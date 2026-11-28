@@ -54,8 +54,8 @@ and the 250 ms slow-attempt threshold (happy-eyeballs-v3), idle eviction,
 the per-read deadline — and every timestamp it mints (correlation ids) runs
 through the **canonical `Clock` contract** from `@browsercore/contracts`
 (`src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
-contract supersedes the former package-local clock shapes in
-tls/http1/http2/http3/quic.
+contract is the single time contract across the stack
+(tls/http1/http2/http3/quic).
 
 ```ts
 export interface Clock {
@@ -70,8 +70,8 @@ export interface Clock {
 Pass `clock` in `TransportOptions` (both `connect()` and
 `TcpTransport.create()` accept it). Omit it and the transport runs on the
 exported `systemClock` default, which delegates to the platform globals
-(`Date.now()`, `performance.now()`, `setTimeout`), behavior identical to
-earlier versions. Composition roots that assemble a `Platform` can thread
+(`Date.now()`, `performance.now()`, `setTimeout`). Composition roots that
+assemble a `Platform` can thread
 `platform.time` straight through: the field is already the `Clock` contract.
 
 Unit contract honored throughout this package:
@@ -83,10 +83,9 @@ Unit contract honored throughout this package:
   timeout early nor stretch the budget.
 - **`now()` only where wall time is semantically required**, for correlation-id
   minting (`connect()` ids are `transport_${clock.now().toString(36)}`).
-- **`TimerHandle` is opaque**: timer tokens are `object`, killing what the
-  runtime-coupling audit flagged as the polyrepo's only `NodeJS.Timeout`
-  leak into published `.d.ts` (`src/timers.ts` used to annotate its handles
-  with it).
+- **`TimerHandle` is opaque**: timer tokens are `object`, never a runtime
+  timer type — no `NodeJS.Timeout` (or equivalent) leaks into the published
+  `.d.ts`.
 
 ### Deterministic testing
 
@@ -109,7 +108,7 @@ clock.advance(4_999);               // still pending, exactly
 clock.advance(1);                   // ConnectTimeoutError, "timed out after 5000ms"
 ```
 
-The package's own suite exercises both sides: the pre-existing tests run on
+The package's own suite exercises both sides: the rest of the suite runs on
 the default `systemClock` (real platform timers), while
 `tests/deterministic-clock.test.ts` drives the connect deadline,
 cancellation, idle eviction, and read deadlines at exact virtual deadlines,
@@ -168,8 +167,8 @@ Resolution streams: the preferred family's lookup starts at t=0; the other
 family's lookup starts no later than the earliest of — the 50 ms resolution
 delay (when no endpoint is known yet), the 250 ms slow mark of a running
 attempt, or the moment a failed attempt has no preferred endpoint left to
-try. The first TCP attempt starts as soon as ANY endpoint is known — DNS
-latency for the preferred family no longer delays the first SYN.
+try. The first TCP attempt starts as soon as ANY endpoint is known — the first
+SYN waits only for the first known endpoint, not for resolution to complete.
 
 | Situation | SYN order and timing |
 | --- | --- |
