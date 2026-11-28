@@ -212,18 +212,24 @@ latency for the preferred family no longer delays the first SYN.
 | --- | --- | --- |
 | `connect()` | function | Resolve DNS and establish a TCP transport |
 | `resolveHost()` | function | Resolve a host to an address (injectable lookup) |
+| `resolveHostCandidates()` | function | Resolve a host to EVERY address of both families, preferred family first (one `lookupAll` when provided, else two awaited `lookup` calls) |
 | `TcpTransport` | class | Concrete `Transport` implementation |
 | `Transport` | interface | Public contract higher layers depend on (extends `EventProvider`) |
+| `StreamTransport` / `DatagramTransport` | types | Reliable ordered byte stream (alias of the canonical `Transport`) and datagram transport, re-exported from `@browsercore/contracts` |
 | `TransportOptions` | interface | Options for `connect()` (timeouts, `connectStrategy`, IPv6, DNS, no-delay, events, clock) |
 | `ConnectStrategy` | type | `"chrome" \| "happy-eyeballs-v3"` — dual-family connect strategy (default `"chrome"`) |
 | `TransportState` | discriminated union | `connecting \| open \| closing \| closed` |
 | `CloseReason` | discriminated union | Why a transport closed (`client_close`, `remote_close`, `error`, `timeout`) |
 | `ResolvedAddress` | interface | Address family + IP returned by `resolveHost()` |
 | `TransportError` | class | Base typed error (with `details` and `cause`) |
+| `ensureTransportError()` | function | Narrow a caught error to a typed `TransportError`, wrapping foreign errors |
 | `ConnectTimeoutError` | class | Connection timed out |
 | `DnsResolutionError` | class | DNS lookup failed |
 | `IdleTimeoutError` | class | No data flowed within the idle timeout |
 | `ReadTimeoutError` | class | A `read()` saw no data within the per-read timeout |
+| `DeterministicRandom` / `createRandomSource()` | class / function | Injectable `RandomSource` for downstream protocol layers — `DeterministicRandom` is a seeded xorshift32 for repeatable tests, NOT cryptographically secure; the default source uses Web Crypto |
+| `createTypedEventEmitter()` | function | Typed event surface over an injected `EventProvider` (backend stays swappable) |
+| `Net` / `Socket` / `DnsResolver` / `ConnectOptions` / `IPAddress` | interfaces (re-export) | Platform adapter contracts re-exported from `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock`, platform globals (`Date.now`, `performance.now`, `setTimeout`) |
 | `Clock` / `TimerHandle` | interface / type | Canonical time contract re-exported from `@browsercore/contracts` |
 
@@ -232,6 +238,7 @@ latency for the preferred family no longer delays the first SYN.
 
 ```
 @browsercore/transport
+├── @browsercore/contracts  (interfaces only: Net, DnsResolver, Clock, EventProvider, Transport)
 ├── node:net   (injected via TransportOptions.net)
 ├── node:dns   (injected via TransportOptions.dns)
 ├── (event backend injected via TransportOptions.events, no node:events import)
@@ -261,7 +268,8 @@ Every higher networking layer communicates with the network exclusively through 
 
 ## Documentation
 
-Full API documentation (generated from TSDoc annotations): [docs/README.md](docs/README.md)
+Full API documentation is generated from the TSDoc annotations with
+`npm run docs` (TypeDoc + typedoc-plugin-markdown, output in `docs/`).
 
 ## Contributing
 
