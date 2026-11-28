@@ -400,7 +400,7 @@ describe("connect-timeout on an injected Clock", () => {
         expect(attempt.error).toBeInstanceOf(ConnectTimeoutError);
     });
 
-    it("caps the non-final fallback attempt at 300ms of virtual time, then connects", async () => {
+    it("starts the IPv4 sub-job at the 300ms family-fallback timer while IPv6 hangs, then connects", async () => {
         const clock = new ManualClock();
         const { net, sockets } = fakeNet();
         const connectPromise = connect({
@@ -415,23 +415,27 @@ describe("connect-timeout on an injected Clock", () => {
         const attempt = track(connectPromise);
 
         await drain();
-        // First candidate (AAAA) black-holes: capped well under the budget.
-        expect(clock.arms).toEqual([300]);
+        // Chrome 140 default strategy: ONE job-deadline timer for the whole
+        // budget (it covers DNS too) plus the 300ms family-fallback timer
+        // (kIPv6FallbackTime) — there are NO per-attempt timers anymore.
+        expect(clock.arms).toEqual([5_000, 300]);
+        expect(sockets).toHaveLength(1); // IPv6 sub-job only, hanging
+
         clock.advance(299);
         await drain();
         expect(attempt.done).toBe(false);
+        expect(sockets).toHaveLength(1); // held at N-1 — impossible under a real timer
 
-        clock.advance(1); // fallback budget elapses -> next candidate
+        clock.advance(1); // fallback fires -> IPv4 sub-job starts IN PARALLEL
         await drain();
         expect(sockets).toHaveLength(2);
-        // Final candidate gets the REST of the budget (5_000 - 300), exactly.
-        expect(clock.arms).toEqual([300, 4_700]);
 
-        sockets[1]!.emit("connect");
+        sockets[1]!.emit("connect"); // IPv4 wins; the hanging IPv6 socket loses
         const transport = await connectPromise;
         expect(attempt.error).toBeUndefined();
         expect(transport.state.state).toBe("open");
-        expect(clock.pendingCount).toBe(0); // connect timer cleared on success
+        expect(sockets[0]!.socket.destroyed).toBe(true); // loser socket destroyed
+        expect(clock.pendingCount).toBe(0); // job-deadline timer cleared on success
         await transport.close();
     });
 });

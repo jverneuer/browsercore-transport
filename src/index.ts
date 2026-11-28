@@ -35,6 +35,7 @@ export type { TransportErrorDetails } from "./errors.js";
 export {
     systemClock,
     type CloseReason,
+    type ConnectStrategy,
     type ResolvedAddress,
     type TransportId,
     type TransportOptions,

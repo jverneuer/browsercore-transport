@@ -14,35 +14,33 @@ import type { Clock, EventProvider, Socket } from "@browsercore/contracts";
 import {
     systemClock,
     type CloseReason,
+    type ConnectStrategy,
     type Deferred,
     type DrainQueue,
-    type ResolvedAddress,
     type Transport,
     type TransportId,
     type TransportOptions,
     type TransportState,
     type TransportTimers,
 } from "./types.js";
-import { ConnectTimeoutError, TransportError, ensureTransportError } from "./errors.js";
+import { TransportError, ensureTransportError } from "./errors.js";
 import { assertNever } from "./utils.js";
 import { createScopedEventProvider } from "./events.js";
 import { createDeferred } from "./deferred.js";
 import { createDrainQueue } from "./drain.js";
 import { createTransportTimers } from "./timers.js";
-import { resolveHost, resolveHostCandidates } from "./resolve.js";
+import { resolveHost } from "./resolve.js";
+import { startConnectJob } from "./connect-job.js";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_IPV6 = true;
 const DEFAULT_NO_DELAY = true;
 /**
- * Per-attempt connect cap for every candidate EXCEPT the last one. When the
- * first candidate is unreachable at the network level (e.g. an AAAA route that
- * black-holes SYN packets), waiting out the full connect timeout before trying
- * the next family would make the fallback useless in practice — real stacks
- * (Chrome, Node's autoSelectFamily) cap each non-final attempt at a few
- * hundred milliseconds. The final candidate gets the remaining budget.
+ * Chrome 140's default connect shape is the default here too: full
+ * resolution, per-family sub-jobs, the 300 ms `kIPv6FallbackTime` hand-off.
+ * HappyEyeballsV3 stays an experiment in Chrome — it stays opt-in here.
  */
-const FALLBACK_ATTEMPT_TIMEOUT_MS = 300;
+const DEFAULT_CONNECT_STRATEGY: ConnectStrategy = "chrome";
 
 /**
  * Prefix for the per-instance event channels this transport registers on the
@@ -193,28 +191,27 @@ export class TcpTransport implements Transport {
     }
 
     /**
-     * Resolve DNS, open the socket, and wire lifecycle events.
+     * Run the connect job (DNS + attempt strategy) and wire the winning
+     * socket.
      *
-     * Sets up the connect timer, idle/per-read timers, the backpressure queue,
-     * and all socket event handlers (`connect`, `data`, `drain`, `end`, `error`, `close`).
-     * Resolves once the socket connects; rejects on DNS failure, connect timeout, or error.
+     * Sets up idle/per-read timers and the backpressure queue, starts ONE
+     * connect job (see `src/connect-job.ts` for the two strategies and the
+     * job-level deadline), and — only on success — wires the session event
+     * surface (`data`, `drain`, `end`, `error`, `close`) to the WINNING
+     * socket. Losing sub-job sockets never carry session handlers, so no
+     * late event can move a closed transport back to `"open"`. Rejects on
+     * DNS failure, connect timeout, or total attempt failure.
      *
      * @param options - Connection configuration.
      * @throws {DnsResolutionError} If DNS resolution fails.
-     * @throws {ConnectTimeoutError} If the connect timeout elapses.
+     * @throws {ConnectTimeoutError} If the job-level deadline elapses.
      * @throws {TransportError} On socket error before connection.
      */
     private async _establish(options: TransportOptions): Promise<void> {
         const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
         const ipv6 = options.ipv6 ?? DEFAULT_IPV6;
         const noDelay = options.noDelay ?? DEFAULT_NO_DELAY;
-
-        // Resolve BOTH families up front, preferred family first, so a failed
-        // or unreachable first candidate can fall back to the other one. A
-        // single-family resolver made the caller's connectivity hinge on one
-        // address: hosts without an AAAA record failed outright under an IPv6
-        // preference, and AAAA routes that black-hole could never fall back.
-        const candidates = await resolveHostCandidates(options.host, ipv6, options.dns);
+        const connectStrategy = options.connectStrategy ?? DEFAULT_CONNECT_STRATEGY;
 
         // Timers and the backpressure queue are created here (not the
         // constructor) because their configuration derives from `options`.
@@ -232,157 +229,91 @@ export class TcpTransport implements Transport {
         });
         this.drain = createDrainQueue();
 
-        // Happy-eyeballs-style sequential fallback: every candidate except the
-        // last gets a short per-attempt cap; the final candidate gets the rest
-        // of the connect budget so a single-candidate resolution behaves
-        // exactly like the historical full-timeout path. The deadline is
-        // MONOTONIC — wall-clock steps (NTP) must never stretch or shrink the
-        // connect budget.
-        const deadlineMs = this.clock.monotonic() + connectTimeoutMs;
-        let lastError: Error = new TransportError("no resolved addresses");
-        for (const [i, candidate] of candidates.entries()) {
-            const isLast = i === candidates.length - 1;
-            const remaining = deadlineMs - this.clock.monotonic();
-            const attemptTimeoutMs = isLast
-                ? Math.max(remaining, 1)
-                : Math.min(Math.max(remaining, 1), FALLBACK_ATTEMPT_TIMEOUT_MS);
-            try {
-                // oxlint-disable-next-line no-await-in-loop -- fallback attempts must run in order; each starts only if the previous failed
-                await this._openSocket(options, candidate, noDelay, attemptTimeoutMs);
-                return;
-            } catch (err) {
-                lastError = err instanceof Error ? err : new Error(String(err));
-                if (this.clock.monotonic() >= deadlineMs) {
-                    break;
-                }
-            }
-        }
-        throw lastError;
+        // One connect job owns DNS + every attempt: resolution happens INSIDE
+        // the job budget (`connectTimeoutMs` covers DNS and all attempts),
+        // the strategy shapes the SYN order/timing, and the job surfaces the
+        // winning socket — the only one that ever gets session handlers.
+        const job = startConnectJob({
+            host: options.host,
+            port: options.port,
+            noDelay,
+            localAddress: options.localAddress,
+            net: options.net,
+            dns: options.dns,
+            clock: this.clock,
+            strategy: connectStrategy,
+            preferIpv6: ipv6,
+            connectTimeoutMs,
+        });
+        const outcome = await job.done;
+        this.socket = outcome.socket;
+        this._wireSession(outcome.socket);
+        this.transition({ state: "open" });
+        this.timers.resetIdle();
     }
 
     /**
-     * Open a socket to one resolved candidate and wait for the TCP handshake.
+     * Wire the session event surface to the (already connected) winning
+     * socket: `data`, `drain`, `end`, `error`, `close`. Pre-connect failures
+     * were handled inside the connect job — every handler here assumes an
+     * open socket, which is what makes a late event on a LOSING socket
+     * structurally inert: losers are never wired.
      *
-     * Wires the full session event surface (`data`, `drain`, `end`, `error`,
-     * `close`) once the socket connects. On a failed attempt the socket is
-     * detached (listeners removed, destroyed) so the caller can retry with the
-     * next candidate without stale handlers firing.
-     *
-     * @param options - Connection configuration (net adapter, local address).
-     * @param candidate - The resolved address to connect to.
-     * @param noDelay - Whether to disable Nagle's algorithm.
-     * @param timeoutMs - Connect budget for THIS attempt.
+     * @param socket - The winning socket from the connect job.
      */
-    private _openSocket(
-        options: TransportOptions,
-        candidate: ResolvedAddress,
-        noDelay: boolean,
-        timeoutMs: number,
-    ): Promise<void> {
-        return new Promise<void>((resolve, reject) => {
-            let settled = false;
-            let connected = false;
-            const socket = options.net.connect({
-                host: candidate.address,
-                port: options.port,
-                noDelay,
-                ...(options.localAddress === undefined ? {} : { localAddress: options.localAddress }),
-                family: candidate.family,
-            });
-            this.socket = socket;
+    private _wireSession(socket: Socket): void {
+        socket.on("data", (chunk: Uint8Array) => {
+            this.timers.resetIdle();
+            this.timers.clearRead();
+            const data = chunk;
+            this.emit("data", data);
+            const pending = this.pendingRead;
+            if (pending) {
+                this.pendingRead = undefined;
+                pending.resolve(data);
+            } else {
+                this.readBuffer.push(data);
+            }
+        });
 
-            const fail = (err: Error): void => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                this.clock.clearTimeout(connectTimer);
-                // Handlers on a never-connected socket are all guarded by the
-                // settled/connected flags, so the dead attempt's events cannot
-                // fire session behavior or state transitions after destroy().
-                socket.destroy(err);
-                reject(err);
-            };
+        socket.on("drain", () => {
+            this.drain.notifyDrain();
+        });
 
-            const connectTimer = this.clock.setTimeout(timeoutMs, () => {
-                fail(new ConnectTimeoutError(options.host, options.port, timeoutMs));
-            });
+        socket.on("end", () => {
+            this.emit("end");
+            this.rejectPendingRead(new TransportError("remote closed before read delivered"));
+        });
 
-            socket.once("connect", () => {
-                connected = true;
-                this.clock.clearTimeout(connectTimer);
-                this.transition({ state: "open" });
-                this.timers.resetIdle();
-                settled = true;
-                resolve();
-            });
+        socket.on("error", (err: Error) => {
+            // Only re-emit if a consumer is listening. During a failed
+            // connect() the transport has no owner yet, so an unhandled
+            // "error" would throw — the error is still surfaced via the
+            // rejected connect promise and the "closed"/error transition.
+            if (this.listenerCount("error") > 0) {
+                this.emit("error", err);
+            }
+            this.rejectPendingRead(err);
+            this.drain.reject(err);
+            if (this.state.state !== "closed") {
+                this.transition({ state: "closed", reason: { kind: "error", error: err } });
+            }
+        });
 
-            socket.on("data", (chunk: Uint8Array) => {
-                this.timers.resetIdle();
-                this.timers.clearRead();
-                const data = chunk;
-                this.emit("data", data);
-                const pending = this.pendingRead;
-                if (pending) {
-                    this.pendingRead = undefined;
-                    pending.resolve(data);
-                } else {
-                    this.readBuffer.push(data);
-                }
-            });
-
-            socket.on("drain", () => {
-                this.drain.notifyDrain();
-            });
-
-            socket.on("end", () => {
-                this.emit("end");
-                this.rejectPendingRead(new TransportError("remote closed before read delivered"));
-            });
-
-            socket.on("error", (err: Error) => {
-                // A pre-connect error (refused, unreachable, …) fails THIS
-                // attempt so the caller can fall back to the next candidate
-                // immediately instead of waiting out the connect timer.
-                if (!connected) {
-                    fail(err instanceof Error ? err : new Error(String(err)));
-                    return;
-                }
-                // Only re-emit if a consumer is listening. During a failed
-                // connect() the transport has no owner yet, so an unhandled
-                // "error" would throw — the error is still surfaced via the
-                // rejected connect promise and the "closed"/error transition.
-                if (this.listenerCount("error") > 0) {
-                    this.emit("error", err);
-                }
-                this.rejectPendingRead(err);
-                this.drain.reject(err);
-                if (this.state.state !== "closed") {
-                    this.transition({ state: "closed", reason: { kind: "error", error: err } });
-                }
-            });
-
-            socket.on("close", (hadError: boolean) => {
-                if (!connected) {
-                    // The attempt never completed (error already handled it,
-                    // or the socket died silently before connecting).
-                    fail(new TransportError("socket closed before connect completed"));
-                    return;
-                }
-                this.timers.clearAll();
-                // Only auto-transition on *unexpected* closes (still open/connecting).
-                // A user-initiated close() drives the transition to "closed" itself.
-                if (this.state.state === "open" || this.state.state === "connecting") {
-                    const reason: CloseReason = hadError
-                        ? { kind: "error", error: new TransportError("socket closed with error") }
-                        : { kind: "remote_close" };
-                    this.transition({ state: "closed", reason });
-                }
-                const closeErr = new TransportError("socket closed");
-                this.rejectPendingRead(closeErr);
-                this.drain.reject(closeErr);
-                this.emit("close", hadError);
-            });
+        socket.on("close", (hadError: boolean) => {
+            this.timers.clearAll();
+            // Only auto-transition on *unexpected* closes (still open/connecting).
+            // A user-initiated close() drives the transition to "closed" itself.
+            if (this.state.state === "open" || this.state.state === "connecting") {
+                const reason: CloseReason = hadError
+                    ? { kind: "error", error: new TransportError("socket closed with error") }
+                    : { kind: "remote_close" };
+                this.transition({ state: "closed", reason });
+            }
+            const closeErr = new TransportError("socket closed");
+            this.rejectPendingRead(closeErr);
+            this.drain.reject(closeErr);
+            this.emit("close", hadError);
         });
     }
 
