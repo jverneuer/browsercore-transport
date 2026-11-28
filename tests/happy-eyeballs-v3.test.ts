@@ -734,4 +734,43 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
         expect(transport.state.state).toBe("open");
         await transport.close();
     });
+
+    it("dedupes a passthrough resolver's SECOND delivery after the first attempt FAILS (exactly one dial)", async () => {
+        // The failure-path half of the passthrough contract: the duplicate
+        // arrives after the first attempt REFUSED (the failure started the
+        // alternate lookup on demand and it answered with the SAME address)
+        // — the attempted/in-flight dedupe must drop it, so the refused
+        // endpoint is dialed exactly ONCE and the LAST TCP error surfaces.
+        const clock = new ManualClock();
+        const { net, sockets, attempts } = fakeNet(clock);
+        const { dns, settle } = scriptedDns(clock, {});
+        const passthrough = (family: 4 | 6): IPAddress[] => [
+            { address: "edge.example", family },
+        ];
+        const connectPromise = v3Connect(net, dns, clock);
+        const attempt = { error: undefined as Error | undefined, done: false };
+        connectPromise.then(
+            () => {
+                attempt.done = true;
+            },
+            (err: unknown) => {
+                attempt.done = true;
+                attempt.error = err instanceof Error ? err : new Error(String(err));
+            },
+        );
+
+        await drain();
+        settle(6, passthrough(6)); // t=0: the only delivery → the only dial
+        await drain();
+        expect(attempts).toEqual([{ host: "edge.example", family: 6, atMs: 0 }]);
+
+        sockets[0]!.emit("error", new Error("edge refused"));
+        await drain();
+        settle(4, passthrough(4)); // duplicate delivery after the refusal
+        await drain();
+        expect(attempts).toHaveLength(1); // never a second dial of edge.example
+        expect(attempt.done).toBe(true);
+        expect(attempt.error?.message).toBe("edge refused"); // the LAST TCP error
+        expect(clock.pendingCount).toBe(0);
+    });
 });

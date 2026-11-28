@@ -524,6 +524,30 @@ describe("chrome connect strategy (default)", () => {
         await transport.close();
     });
 
+    it("refused first attempt of a passthrough resolver still dials exactly ONCE", async () => {
+        // The dedupe's failure path: the passthrough resolver's single
+        // candidate refuses — the transport must NOT re-dial the same
+        // address from a duplicate candidate; the job surfaces the TCP
+        // refusal as a total failure.
+        const clock = new ManualClock();
+        const { net, sockets, attempts } = fakeNet();
+        const passthrough: DnsResolver = {
+            lookup: () => Promise.resolve([{ address: "edge.example", family: 6 }]),
+        };
+        const connectPromise = dualStackConnect(net, passthrough, clock);
+        const attempt = track(connectPromise);
+
+        await drain();
+        expect(attempts).toHaveLength(1); // one candidate → one dial
+
+        sockets[0]!.emit("error", new Error("edge refused"));
+        await drain();
+        expect(attempts).toHaveLength(1); // exactly ONE dial ever
+        expect(attempt.done).toBe(true);
+        expect(attempt.error?.message).toBe("edge refused");
+        expect(clock.pendingCount).toBe(0);
+    });
+
     it("rejects with DnsResolutionError when neither family resolves", async () => {
         const clock = new ManualClock();
         const { net, attempts } = fakeNet();
