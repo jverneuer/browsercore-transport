@@ -426,20 +426,16 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
     }
 
     // -------------------------------------------------------------------------
-    // Strategy: "happy-eyeballs-v3" (opt-in) — streaming lookups, eager first
-    // attempt, 250 ms slow-attempt parallel fan-out, preference flip on slow
-    // success, last TCP error surfaced on total failure.
+    // Strategy: "happy-eyeballs-v3" (opt-in) — streaming lookups with the
+    // alternate family racing no later than the 50 ms resolution delay, the
+    // 250 ms slow mark, or the preferred family's exhaustion; eager first
+    // attempt; 250 ms slow-attempt parallel fan-out; last TCP error surfaced
+    // on total failure.
     // -------------------------------------------------------------------------
 
     function runHappyEyeballs(): void {
         const preferredFamily: 4 | 6 = config.preferIpv6 ? 6 : 4;
         const alternateFamily: 4 | 6 = config.preferIpv6 ? 4 : 6;
-        /**
-         * Flips when a slow attempt to the OTHER family wins (Chromium: for
-         * the rest of the request group; here for the rest of this connect —
-         * every endpoint choice made after the flip reads this preference).
-         */
-        let familyPreference: 4 | 6 = preferredFamily;
 
         /** Known, not-yet-attempted endpoints, per family in delivery order. */
         const queued: Record<4 | 6, ResolvedAddress[]> = { 4: [], 6: [] };
@@ -522,10 +518,16 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
             maybeFailJob();
         }
 
-        /** The family-preference pick: the preferred family's queue first. */
+        /**
+         * The family pick: the preferred family's queue first. Chromium
+         * persists a slow-winner preference flip across its REQUEST GROUP;
+         * one job here is one connect — the flip would be written in the
+         * same tick the job settles and never read again, so it has no
+         * observable counterpart and is not modeled.
+         */
         function pickNextEndpoint(): ResolvedAddress | undefined {
-            const alternateQueue = queued[familyPreference === 6 ? 4 : 6];
-            const pickFrom = queued[familyPreference].length > 0 ? queued[familyPreference] : alternateQueue;
+            const pickFrom =
+                queued[preferredFamily].length > 0 ? queued[preferredFamily] : queued[alternateFamily];
             const next = pickFrom.shift();
             if (next !== undefined) {
                 queuedAddresses.delete(next.address);
@@ -589,11 +591,6 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
                 disarm(slowTimer);
                 runningAttempts.delete(attempt);
                 inFlightAddresses.delete(address.address);
-                // A slow attempt that then succeeds flips the family
-                // preference for the rest of this connect.
-                if (attempt.slow && address.family !== familyPreference) {
-                    familyPreference = address.family;
-                }
                 settleSuccess(socket, address);
             } catch (err) {
                 disarm(slowTimer);

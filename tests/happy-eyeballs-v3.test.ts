@@ -512,12 +512,11 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
         expect(clock.pendingCount).toBe(0);
     });
 
-    it("slow attempt to the non-preferred family wins: flip + destroy the rest", async () => {
-        // The preference flip fires when a SLOW attempt to the OTHER family
-        // wins. Within one connect a flip cannot change any later SYN (a
-        // winning success ends the job), so the observable contract here is:
-        // the slow non-preferred winner takes the socket and every other
-        // attempt is destroyed.
+    it("slow attempt to the non-preferred family wins: the winner takes the socket, the rest destroyed", async () => {
+        // Chromium persists a slow-winner family flip across its REQUEST
+        // GROUP; one job here is one connect — the flip is unobservable, so
+        // the contract is exactly: the slow non-preferred winner takes the
+        // socket and every other attempt is destroyed.
         const clock = new ManualClock();
         const { net, sockets, attempts } = fakeNet(clock);
         const { dns, settle } = scriptedDns(clock, {});

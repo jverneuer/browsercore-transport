@@ -177,8 +177,8 @@ latency for the preferred family no longer delays the first SYN.
 | Preferred DNS slow (>50 ms) | other family's lookup SYN-ready at t=50 ms; first SYN as soon as its endpoint lands |
 | Attempt unconnected at 250 ms | marked slow; the alternate family's lookup starts NOW if it has not already, and a SYN to a DIFFERENT known endpoint (never a repeat) fires immediately at t_first+250 ms, in parallel with the slow attempt — a black-holed preferred family is raced, not left hanging until the job deadline: its alternate endpoint dials the moment the lookup resolves |
 | Attempt fails | next SYN immediately (same tick), to the next untried endpoint |
-| Endpoints of both families queued | preferred family's endpoints are picked first (the family preference) |
-| Slow attempt to the non-preferred family then CONNECTS | it wins; all other sockets destroyed; the family preference flips for the rest of this connect (Chromium: for the rest of its request group) |
+| Endpoints of both families queued | preferred family's endpoints are picked first |
+| Slow attempt to the non-preferred family then CONNECTS | it wins; every other in-flight socket is destroyed |
 | Everything fails (both lookups done, queue empty) | the LAST TCP error (chronologically) is surfaced |
 | Both lookups fail or return nothing | `DnsResolutionError` |
 | DNS or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms) — covers DNS too |
