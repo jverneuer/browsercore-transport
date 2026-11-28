@@ -24,16 +24,18 @@
  *
  * - `"happy-eyeballs-v3"` — the HappyEyeballsV3 experiment
  *   (`net/base/features.cc:86-89`, disabled by default in Chrome;
- *   `net/http/http_stream_pool_attempt_manager.cc`,
- *   `net/dns/dns_task_results_manager.cc`): streaming per-family lookups —
- *   the preferred family first, the other family after a 50 ms resolution
- *   delay if the first has not produced an endpoint; the first TCP attempt
- *   starts as soon as an endpoint is known; an attempt still unconnected
- *   after 250 ms is slow and a parallel attempt to a DIFFERENT endpoint
- *   starts; a failed attempt is followed immediately by another attempt;
- *   first success wins; a slow attempt that then succeeds flips the family
- *   preference for the rest of this connect; on total failure the LAST TCP
- *   error is surfaced.
+ *   `net/dns/dns_task_results_manager.cc`,
+ *   `net/http/http_stream_pool_attempt_manager.cc`): streaming per-family
+ *   lookups — the preferred family first; the other family's lookup starts
+ *   no later than the earliest of a 50 ms resolution delay without a known
+ *   endpoint, the 250 ms slow mark of a running attempt, or the exhaustion
+ *   of the preferred family's endpoints (Chrome races both families'
+ *   queries from the start; the sequential lookups here honor the same
+ *   bound); the first TCP attempt starts as soon as an endpoint is known;
+ *   an attempt still unconnected after 250 ms is slow and a parallel
+ *   attempt to a DIFFERENT endpoint starts; a failed attempt is followed
+ *   immediately by another attempt; first success wins; on total failure
+ *   the LAST TCP error is surfaced.
  *
  * There are deliberately NO per-attempt timeouts: the single job-deadline
  * timer is what kills a hanging DNS lookup or a hanging attempt (Chrome's
@@ -571,6 +573,14 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
 
             const slowTimer = arm(HEV3_ATTEMPT_DELAY_MS, () => {
                 attempt.slow = true;
+                // Chrome's slow mark fans out cross-family: by t_first+250 ms
+                // both families' queries are in flight there (the 50 ms delay
+                // gates availability, not query start), so the alternate
+                // lookup must be running by NOW — a black-holed preferred
+                // family otherwise hangs until the job deadline with the
+                // other family never consulted. Its endpoint, once resolved,
+                // dials in parallel below while this attempt keeps running.
+                startAlternateLookup();
                 maybeStartAttempts();
             });
 
@@ -594,8 +604,9 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
                     return;
                 }
                 // Failed attempt → immediately another attempt. With no
-                // endpoint queued and the other lookup never started,
-                // starting it IS the next attempt.
+                // endpoint queued, the preferred family's endpoints are
+                // exhausted — if the other lookup never started, starting
+                // it IS the next attempt.
                 if (!alternateLookupStarted && queuedCount() === 0) {
                     startAlternateLookup();
                 }

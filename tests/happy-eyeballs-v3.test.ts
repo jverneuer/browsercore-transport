@@ -9,8 +9,9 @@ import { createMockEventProvider } from "./test-helpers.js";
  * Chrome), on a ManualClock + fake net/dns.
  *
  * Asserted here: ORDER and TIMING of lookups and dials, never wall time —
- * the preferred family's lookup first, the other family's after the 50 ms
- * resolution delay only if no endpoint is known, the first TCP attempt as
+ * the preferred family's lookup first, the other family's lookup no later
+ * than the 50 ms resolution delay (no endpoint known), the 250 ms slow
+ * mark, or the preferred family's exhaustion; the first TCP attempt as
  * soon as an endpoint is known, the 250 ms slow-attempt fan-out to a
  * different endpoint, an immediate next attempt on failure, first success
  * wins (losers destroyed), the job deadline covering DNS, and the last TCP
@@ -321,6 +322,13 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
 
         clock.advance(1); // t=260: the attempt turns SLOW → parallel attempt
         await drain();
+        // The slow mark is also the latest moment for the alternate family's
+        // lookup to start (its endpoint is not known yet — the queued
+        // same-family one dials now).
+        expect(calls).toEqual([
+            { family: 6, atMs: 0 },
+            { family: 4, atMs: 260 },
+        ]);
         expect(attempts).toEqual([
             { host: "2001:db8::1", family: 6, atMs: 10 },
             { host: "2001:db8::2", family: 6, atMs: 260 }, // a DIFFERENT endpoint
@@ -330,6 +338,48 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
         const transport = await connectPromise;
         expect(transport.state.state).toBe("open");
         expect(sockets[0]!.socket.destroyed).toBe(true); // slow loser destroyed
+        await transport.close();
+    });
+
+    it("black-holed preferred endpoint: the 250 ms slow mark starts the alternate lookup, whose endpoint dials in parallel and wins", async () => {
+        // The primary black-hole case HEv3 exists for: ONE fast preferred
+        // endpoint, its SYN never answered. Chrome has both families'
+        // queries in flight from the start; here the 250 ms slow mark is
+        // the latest moment the alternate lookup may start — its endpoint
+        // then dials IN PARALLEL while the slow attempt keeps running, and
+        // first success wins.
+        const clock = new ManualClock();
+        const { net, sockets, attempts } = fakeNet(clock);
+        const { dns, calls, settle } = scriptedDns(clock, {});
+        const connectPromise = v3Connect(net, dns, clock);
+
+        await drain();
+        settle(6, [V6A]); // t=0: preferred endpoint known → the only SYN
+        await drain();
+        expect(calls).toEqual([{ family: 6, atMs: 0 }]); // no alternate yet
+        expect(attempts).toEqual([{ host: "2001:db8::1", family: 6, atMs: 0 }]);
+
+        clock.advance(250); // t=250: the attempt turns SLOW
+        await drain();
+        // The alternate family's lookup started AT the slow mark.
+        expect(calls).toEqual([
+            { family: 6, atMs: 0 },
+            { family: 4, atMs: 250 },
+        ]);
+        expect(attempts).toHaveLength(1); // nothing to dial yet
+
+        settle(4, [V4A]); // t=250: alternate endpoint resolves → parallel SYN
+        await drain();
+        expect(attempts).toEqual([
+            { host: "2001:db8::1", family: 6, atMs: 0 },
+            { host: "192.0.2.10", family: 4, atMs: 250 },
+        ]);
+        expect(sockets[0]!.socket.destroyed).toBe(false); // slow attempt keeps running
+
+        sockets[1]!.emit("connect"); // first success wins
+        const transport = await connectPromise;
+        expect(transport.state.state).toBe("open");
+        expect(sockets[0]!.socket.destroyed).toBe(true); // the slow loser destroyed
         await transport.close();
     });
 
@@ -359,21 +409,28 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
         await transport.close();
     });
 
-    it("a SLOW attempt with NO different endpoint fans out to nothing", async () => {
+    it("a SLOW attempt with NO different endpoint dials nothing new but starts the alternate lookup", async () => {
         const clock = new ManualClock();
         const { net, sockets, attempts } = fakeNet(clock);
         // One address only: the slow marking must NOT repeat-dial the same
-        // endpoint — there is simply nothing to fan out to.
-        const { dns, settle } = scriptedDns(clock, {});
+        // endpoint — but the 250 ms mark is the latest moment for the
+        // alternate family's lookup to start racing (no dial yet: no
+        // alternate endpoint is known).
+        const { dns, calls, settle } = scriptedDns(clock, {});
         const connectPromise = v3Connect(net, dns, clock);
 
         await drain();
         settle(6, [V6A]);
         await drain();
         expect(attempts).toEqual([{ host: "2001:db8::1", family: 6, atMs: 0 }]);
+        expect(calls).toEqual([{ family: 6, atMs: 0 }]);
 
         clock.advance(250); // slow — no different endpoint queued
         await drain();
+        expect(calls).toEqual([
+            { family: 6, atMs: 0 },
+            { family: 4, atMs: 250 },
+        ]);
         expect(attempts).toHaveLength(1);
 
         sockets[0]!.emit("connect");

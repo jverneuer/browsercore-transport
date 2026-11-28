@@ -164,17 +164,18 @@ deadline.
 
 ### `"happy-eyeballs-v3"` (opt-in) — what a server observes
 
-Resolution streams: the preferred family's lookup starts at t=0, the other
-family's lookup starts 50 ms later UNLESS an endpoint is already known
-(also on demand, the moment a failed attempt has no endpoint left to try).
-The first TCP attempt starts as soon as ANY endpoint is known — DNS latency
-for the preferred family no longer delays the first SYN.
+Resolution streams: the preferred family's lookup starts at t=0; the other
+family's lookup starts no later than the earliest of — the 50 ms resolution
+delay (when no endpoint is known yet), the 250 ms slow mark of a running
+attempt, or the moment a failed attempt has no preferred endpoint left to
+try. The first TCP attempt starts as soon as ANY endpoint is known — DNS
+latency for the preferred family no longer delays the first SYN.
 
 | Situation | SYN order and timing |
 | --- | --- |
 | Preferred DNS fast, endpoint connects | lookup at t=0, SYN at t≈0; no other lookup, no other SYN |
 | Preferred DNS slow (>50 ms) | other family's lookup SYN-ready at t=50 ms; first SYN as soon as its endpoint lands |
-| Attempt unconnected at 250 ms | marked slow; a SYN to a DIFFERENT endpoint (never a repeat) fires immediately at t_first+250 ms, in parallel with the slow attempt |
+| Attempt unconnected at 250 ms | marked slow; the alternate family's lookup starts NOW if it has not already, and a SYN to a DIFFERENT known endpoint (never a repeat) fires immediately at t_first+250 ms, in parallel with the slow attempt — a black-holed preferred family is raced, not left hanging until the job deadline: its alternate endpoint dials the moment the lookup resolves |
 | Attempt fails | next SYN immediately (same tick), to the next untried endpoint |
 | Endpoints of both families queued | preferred family's endpoints are picked first (the family preference) |
 | Slow attempt to the non-preferred family then CONNECTS | it wins; all other sockets destroyed; the family preference flips for the rest of this connect (Chromium: for the rest of its request group) |
