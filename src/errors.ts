@@ -5,8 +5,6 @@
  * can match on `kind` instead of parsing messages.
  */
 
-import { assertNever } from "./utils.js";
-
 /** Arbitrary structured metadata attached to a {@link TransportError} (e.g. host, port, timeoutMs). */
 export type TransportErrorDetails = Record<string, unknown>;
 
@@ -192,5 +190,3 @@ export function ensureTransportError(e: unknown): TransportError {
     }
     return new TransportError(typeof e === "string" ? e : "unknown transport error");
 }
-
-void assertNever; // referenced for tree-shaking safety in bundlers
