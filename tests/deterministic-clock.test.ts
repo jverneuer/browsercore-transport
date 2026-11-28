@@ -5,12 +5,15 @@ import {
     IdleTimeoutError,
     ReadTimeoutError,
     systemClock,
+    TcpTransport,
     type Clock,
     type TimerHandle,
+    type TransportId,
+    type TransportOptions,
 } from "../src/index.js";
 import { createTransportTimers } from "../src/timers.js";
 import { createId } from "../src/utils.js";
-import type { DnsResolver, IPAddress, Net, Socket } from "@browsercore/contracts";
+import type { DnsResolver, EventProvider, IPAddress, Net, Socket } from "@browsercore/contracts";
 import { createMockEventProvider } from "./test-helpers.js";
 
 /**
@@ -400,7 +403,7 @@ describe("connect-timeout on an injected Clock", () => {
         expect(attempt.error).toBeInstanceOf(ConnectTimeoutError);
     });
 
-    it("caps the non-final fallback attempt at 300ms of virtual time, then connects", async () => {
+    it("starts the IPv4 sub-job at the 300ms family-fallback timer while IPv6 hangs, then connects", async () => {
         const clock = new ManualClock();
         const { net, sockets } = fakeNet();
         const connectPromise = connect({
@@ -415,23 +418,27 @@ describe("connect-timeout on an injected Clock", () => {
         const attempt = track(connectPromise);
 
         await drain();
-        // First candidate (AAAA) black-holes: capped well under the budget.
-        expect(clock.arms).toEqual([300]);
+        // Chrome 140 default strategy: ONE job-deadline timer for the whole
+        // budget (it covers DNS too) plus the 300ms family-fallback timer
+        // (kIPv6FallbackTime) — there are NO per-attempt timers anymore.
+        expect(clock.arms).toEqual([5_000, 300]);
+        expect(sockets).toHaveLength(1); // IPv6 sub-job only, hanging
+
         clock.advance(299);
         await drain();
         expect(attempt.done).toBe(false);
+        expect(sockets).toHaveLength(1); // held at N-1 — impossible under a real timer
 
-        clock.advance(1); // fallback budget elapses -> next candidate
+        clock.advance(1); // fallback fires -> IPv4 sub-job starts IN PARALLEL
         await drain();
         expect(sockets).toHaveLength(2);
-        // Final candidate gets the REST of the budget (5_000 - 300), exactly.
-        expect(clock.arms).toEqual([300, 4_700]);
 
-        sockets[1]!.emit("connect");
+        sockets[1]!.emit("connect"); // IPv4 wins; the hanging IPv6 socket loses
         const transport = await connectPromise;
         expect(attempt.error).toBeUndefined();
         expect(transport.state.state).toBe("open");
-        expect(clock.pendingCount).toBe(0); // connect timer cleared on success
+        expect(sockets[0]!.socket.destroyed).toBe(true); // loser socket destroyed
+        expect(clock.pendingCount).toBe(0); // job-deadline timer cleared on success
         await transport.close();
     });
 });
@@ -581,5 +588,92 @@ describe("Clock.sleep (contract surface)", () => {
         clock.advance(1);
         await sleepPromise;
         expect(resolved).toBe(true);
+    });
+});
+
+describe("close() during connect (deterministic cancellation)", () => {
+    // The transport instance is only returned once `connect()` resolves, so
+    // the regression drives the instance directly (private constructor +
+    // `_establish`, both compile-time-private and runtime-reachable — the
+    // same seam transport-lifecycle.test.ts uses for `_state`).
+    type TransportFactory = new (
+        id: TransportId,
+        events: EventProvider,
+        clock: Clock,
+    ) => TcpTransport;
+
+    function newInstance(clock: ManualClock): TcpTransport {
+        const Ctor = TcpTransport as unknown as TransportFactory;
+        return new Ctor("transport_close_race" as TransportId, createMockEventProvider(), clock);
+    }
+
+    function establish(transport: TcpTransport, net: Net, dns: DnsResolver, clock: ManualClock): Promise<void> {
+        const options: TransportOptions = {
+            host: "close-race.example",
+            port: 443,
+            connectTimeoutMs: 5_000,
+            net,
+            dns,
+            clock,
+        };
+        return (transport as unknown as {
+            _establish(options: TransportOptions): Promise<void>;
+        })._establish(options);
+    }
+
+    it("cancels the job: closed state, destroyed sockets, cleared timers, no late open", async () => {
+        const clock = new ManualClock();
+        const { net, sockets } = fakeNet();
+        const transport = newInstance(clock);
+        const establishAttempt = track(establish(transport, net, DUAL, clock));
+
+        await drain();
+        expect(transport.state.state).toBe("connecting");
+        expect(sockets).toHaveLength(1); // IPv6 sub-job hanging
+
+        const closePromise = transport.close();
+        await drain();
+        await closePromise; // resolves — nothing to wait for
+
+        // Straight to closed with the client_close reason; the pending
+        // connect rejects with the abort; the hang is destroyed; every job
+        // timer (deadline + fallback) is disarmed.
+        expect(transport.state).toEqual({ state: "closed", reason: { kind: "client_close" } });
+        expect(establishAttempt.done).toBe(true);
+        expect(establishAttempt.error?.message).toMatch(/connect aborted: transport closed during connect/);
+        expect(sockets[0]!.socket.destroyed).toBe(true);
+        expect(clock.pendingCount).toBe(0);
+
+        // THE regression: a late `connect` on the destroyed socket must not
+        // move a closed transport back to "open" (the transport.ts:314 bug).
+        sockets[0]!.emit("connect");
+        await drain();
+        expect(transport.state.state).toBe("closed");
+        expect(sockets[0]!.socket.destroyed).toBe(true);
+
+        // Idempotent close on the cancelled transport.
+        await transport.close();
+        expect(transport.state.state).toBe("closed");
+    });
+
+    it("closes during pending DNS: no socket is ever dialed", async () => {
+        const clock = new ManualClock();
+        const { net, sockets } = fakeNet();
+        const hangingDns: DnsResolver = {
+            lookup: () => new Promise(() => {}), // never settles
+        };
+        const transport = newInstance(clock);
+        const establishAttempt = track(establish(transport, net, hangingDns, clock));
+
+        await drain();
+        expect(sockets).toHaveLength(0); // still resolving
+
+        await transport.close();
+        await drain(); // the abort rejection reaches _establish on a microtask
+        expect(transport.state).toEqual({ state: "closed", reason: { kind: "client_close" } });
+        expect(establishAttempt.done).toBe(true);
+        expect(establishAttempt.error?.message).toMatch(/connect aborted/);
+        expect(sockets).toHaveLength(0); // no dial, ever
+        expect(clock.pendingCount).toBe(0); // job-deadline timer disarmed
     });
 });

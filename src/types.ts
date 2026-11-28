@@ -47,6 +47,27 @@ export type {
 export type TransportId = string & { __brand: "TransportId" };
 
 /**
+ * Dual-family connect strategy for {@link TransportOptions.connectStrategy}.
+ *
+ * - `"chrome"` — the DEFAULT. Chrome 140's classic `TransportConnectJob`
+ *   (`net/socket/transport_connect_job.cc`): resolve the host FULLY first
+ *   (one dual-family lookup when the resolver provides one), then run one
+ *   sub-job per family — the preferred family immediately with its addresses
+ *   tried strictly sequentially, the other family joining after a 300 ms
+ *   fallback timer (or immediately when the preferred sub-job fails first).
+ * - `"happy-eyeballs-v3"` — opt-in. Chrome's HappyEyeballsV3 experiment
+ *   (`net/base/features.cc:86-89`, disabled by default in Chrome):
+ *   streaming per-family lookups — the other family's lookup starts no
+ *   later than the 50 ms resolution delay (dns_task_results_manager.cc:78-82),
+ *   the 250 ms slow mark of a running attempt, or the exhaustion of the
+ *   preferred family's endpoints — with the first TCP attempt as soon as
+ *   any endpoint is known, and a slow attempt (250 ms,
+ *   `net/http/http_stream_pool.h:101-102`) spawning a parallel attempt to
+ *   a different endpoint.
+ */
+export type ConnectStrategy = "chrome" | "happy-eyeballs-v3";
+
+/**
  * Options for {@link connect}.
  *
  * All timeout options are disabled by default — set a value to enable the
@@ -59,8 +80,12 @@ export interface TransportOptions {
     /** Target port. */
     readonly port: number;
     /**
-     * Connect timeout in milliseconds. Aborts the connection if the TCP
-     * handshake does not complete in time.
+     * Job-level connect budget in milliseconds. Covers DNS resolution AND
+     * every TCP attempt: a lookup that settles after the deadline is
+     * ignored, and an attempt still unconnected at the deadline fails the
+     * job with a {@link ConnectTimeoutError} (the same one-deadline shape
+     * Chrome's connect job uses — there over 4 minutes, deliberately not
+     * copied here; a crawler wants a caller-tuned bounded connect).
      *
      * @defaultValue 10_000
      */
@@ -80,12 +105,22 @@ export interface TransportOptions {
      * @defaultValue undefined (disabled)
      */
     readonly readTimeoutMs?: number;
-    /** Allow IPv6 addresses. Candidates from BOTH families are resolved and
-     * attempted in preference order with connect-level fallback; this flag
-     * only decides which family is tried first.
+    /**
+     * Preferred address family. Both families are still resolved and
+     * attempted (per {@link TransportOptions.connectStrategy}); this flag
+     * only decides which family's sub-job runs first — `true` starts IPv6
+     * (Chrome's preference), `false` starts IPv4 immediately and joins IPv6
+     * after the fallback delay.
      * @defaultValue true
      */
     readonly ipv6?: boolean;
+    /**
+     * Dual-family connect strategy (see {@link ConnectStrategy} for the two
+     * shapes and their Chromium provenance).
+     *
+     * @defaultValue "chrome"
+     */
+    readonly connectStrategy?: ConnectStrategy;
     /**
      * NODELAY — disable Nagle's algorithm. Recommended for protocol stacks
      * where low latency matters.

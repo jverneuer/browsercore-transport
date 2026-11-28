@@ -6,7 +6,9 @@ import type { TransportOptions } from "../src/types.js";
 import { createMockEventProvider } from "./test-helpers.js";
 
 /**
- * Dual-stack resolution + connect fallback (happy-eyeballs-style sequential).
+ * Dual-stack resolution + connect fallback (the default chrome strategy:
+ * full resolution first, per-family sub-jobs joined by the 300 ms fallback
+ * timer, strictly sequential within a family).
  *
  * The historical behavior resolved a SINGLE address for ONE family chosen by
  * the `ipv6` preference — a host without an AAAA record failed outright under
@@ -132,6 +134,86 @@ describe("resolveHostCandidates", () => {
         const candidates = await resolveHostCandidates("example.com", true, dns);
         expect(candidates).toHaveLength(1);
     });
+
+    it("returns EVERY address per family, resolver order preserved inside each family", async () => {
+        // The connect job dials ALL addresses of a family strictly
+        // sequentially — the resolver must hand over the full lists, not
+        // just the first address of each family (the 0.2.11 shape).
+        const dns = familyDns({
+            6: [
+                { address: "2001:db8::1", family: 6 },
+                { address: "2001:db8::2", family: 6 },
+            ],
+            4: [
+                { address: "192.0.2.10", family: 4 },
+                { address: "192.0.2.11", family: 4 },
+            ],
+        });
+        const candidates = await resolveHostCandidates("example.com", true, dns);
+        expect(candidates.map((c) => `${c.address}/${c.family}`)).toEqual([
+            "2001:db8::1/6",
+            "2001:db8::2/6",
+            "192.0.2.10/4",
+            "192.0.2.11/4",
+        ]);
+    });
+
+    it("ipv6:false orders the IPv4 addresses first (preference is ordering only)", async () => {
+        const dns = familyDns({
+            6: [{ address: "2001:db8::1", family: 6 }],
+            4: [
+                { address: "192.0.2.10", family: 4 },
+                { address: "192.0.2.11", family: 4 },
+            ],
+        });
+        const candidates = await resolveHostCandidates("example.com", false, dns);
+        expect(candidates.map((c) => c.address)).toEqual([
+            "192.0.2.10",
+            "192.0.2.11",
+            "2001:db8::1",
+        ]);
+    });
+
+    it("uses ONE dual-family lookupAll when the resolver provides it", async () => {
+        // Chrome resolves the host with ONE AF_UNSPEC lookup; a resolver with
+        // `lookupAll` (contracts 0.2.9) gets exactly that path.
+        let lookupCalls = 0;
+        let lookupAllCalls = 0;
+        const dns: DnsResolver = {
+            lookup: () => {
+                lookupCalls += 1;
+                return Promise.resolve([{ address: "192.0.2.10", family: 4 }]);
+            },
+            lookupAll: () => {
+                lookupAllCalls += 1;
+                return Promise.resolve([
+                    { address: "2001:db8::1", family: 6 },
+                    { address: "192.0.2.10", family: 4 },
+                    { address: "192.0.2.11", family: 4 },
+                ]);
+            },
+        };
+        const candidates = await resolveHostCandidates("example.com", true, dns);
+        expect(lookupAllCalls).toBe(1);
+        expect(lookupCalls).toBe(0);
+        // The preferred family is ordered first even though the resolver
+        // returned IPv4 addresses first.
+        expect(candidates.map((c) => c.address)).toEqual([
+            "2001:db8::1",
+            "192.0.2.10",
+            "192.0.2.11",
+        ]);
+    });
+
+    it("lookupAll rejection fails the resolution with a typed DNS error", async () => {
+        const dns: DnsResolver = {
+            lookup: () => Promise.resolve([{ address: "192.0.2.10", family: 4 }]),
+            lookupAll: () => Promise.reject(new Error("SERVFAIL")),
+        };
+        await expect(resolveHostCandidates("boom.example", true, dns)).rejects.toThrow(
+            DnsResolutionError,
+        );
+    });
 });
 
 describe("connect dual-stack fallback", () => {
@@ -177,10 +259,12 @@ describe("connect dual-stack fallback", () => {
         await transport.close();
     });
 
-    it("falls back when the first candidate black-holes (connect timeout)", async () => {
-        // IPv6 resolves, SYN never answered — the non-final attempt is capped
-        // well below the connect budget so the fallback stays useful in
-        // real time. Local loopback server must still be reached quickly.
+    it("starts the 300ms family fallback in parallel when the first candidate black-holes", async () => {
+        // IPv6 resolves, SYN never answered — there is NO per-attempt
+        // timeout: the hanging IPv6 SYN keeps running while the 300 ms
+        // family-fallback timer starts the IPv4 sub-job in parallel, and
+        // first success wins. Local loopback server must still be reached
+        // quickly.
         const { net, attempts } = fakeNet((_host, family) => (family === 6 ? "hang" : "connect"));
         const dns = familyDns({
             6: [{ address: "2001:db8::1", family: 6 }],
