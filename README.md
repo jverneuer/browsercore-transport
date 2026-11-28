@@ -48,12 +48,14 @@ cross-delivers `data`/`close`/`error` events between transports.
 
 ## The clock seam (deterministic time)
 
-Every timer this package arms (the connect timeout, the happy-eyeballs
-per-attempt fallback cap, idle eviction, the per-read deadline) and every
-timestamp it mints (correlation ids) runs through the **canonical `Clock`
-contract** from `@browsercore/contracts` (`src/time.ts`), never through bare
-`setTimeout`/`Date.now`. The same contract supersedes the former
-package-local clock shapes in tls/http1/http2/http3/quic.
+Every timer this package arms — the ONE job-level connect deadline, the
+300 ms family-fallback timer (chrome strategy), the 50 ms resolution delay
+and the 250 ms slow-attempt threshold (happy-eyeballs-v3), idle eviction,
+the per-read deadline — and every timestamp it mints (correlation ids) runs
+through the **canonical `Clock` contract** from `@browsercore/contracts`
+(`src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
+contract supersedes the former package-local clock shapes in
+tls/http1/http2/http3/quic.
 
 ```ts
 export interface Clock {
@@ -74,10 +76,11 @@ earlier versions. Composition roots that assemble a `Platform` can thread
 
 Unit contract honored throughout this package:
 
-- **`monotonic()` for elapsed/deadline math**: the connect budget, the
-  300 ms non-final fallback cap, and the `remaining` recomputation all read
-  the monotonic clock, so an NTP wall-clock step mid-connect can neither
-  fire the timeout early nor stretch the budget.
+- **`monotonic()` for elapsed/deadline math**: the job-level connect
+  deadline and the strategy timers (the 300 ms family fallback, the 50 ms
+  resolution delay, the 250 ms slow-attempt threshold) all read the
+  monotonic clock, so an NTP wall-clock step mid-connect can neither fire a
+  timeout early nor stretch the budget.
 - **`now()` only where wall time is semantically required**, for correlation-id
   minting (`connect()` ids are `transport_${clock.now().toString(36)}`).
 - **`TimerHandle` is opaque**: timer tokens are `object`, killing what the
@@ -108,9 +111,99 @@ clock.advance(1);                   // ConnectTimeoutError, "timed out after 500
 
 The package's own suite exercises both sides: the pre-existing tests run on
 the default `systemClock` (real platform timers), while
-`tests/deterministic-clock.test.ts` drives connect timeouts, idle eviction,
-and read deadlines at exact virtual deadlines, including a wall-clock-jump
-simulation proving deadline math ignores `now()`.
+`tests/deterministic-clock.test.ts` drives the connect deadline,
+cancellation, idle eviction, and read deadlines at exact virtual deadlines,
+including a wall-clock-jump simulation proving deadline math ignores
+`now()`. `tests/connect-strategy.test.ts` and
+`tests/happy-eyeballs-v3.test.ts` pin the two strategies' SYN order and
+timing on the same virtual clock.
+
+## Connect strategies
+
+`connectStrategy` (default `"chrome"`) picks how a connect races the two
+address families. Both strategies are modeled on Chromium
+140.0.7339.100 — `"chrome"` on the classic `TransportConnectJob`
+(`net/socket/transport_connect_job.cc`), `"happy-eyeballs-v3"` on the
+HappyEyeballsV3 experiment (`net/base/features.cc:86-89`, disabled by
+default in Chrome). The default never changes: the experiment is opt-in.
+
+### DNS contract note
+
+DNS runs INSIDE the connect budget. Resolution prefers ONE dual-family
+lookup: a resolver that provides `DnsResolver.lookupAll?`
+(`@browsercore/contracts` 0.2.9's optional member — "one system lookup
+where the platform performs one") is called exactly once; otherwise the two
+per-family `lookup` calls run awaited together. Addresses are deduped
+across families, so a passthrough resolver that answers every family with
+the same address (the Cloudflare Workers edge shim) yields exactly ONE
+endpoint and the transport dials it once. The chrome strategy consumes the
+full result before dialing; happy-eyeballs-v3 streams per-family `lookup`
+results as they arrive. A lookup that settles after the deadline is
+ignored.
+
+### `"chrome"` (default) — what a server observes
+
+Resolution completes first; then per-family sub-jobs run. Inside a family,
+addresses are tried STRICTLY SEQUENTIALLY: the next SYN only after the
+previous attempt fails. `ipv6: true` (the default) prefers IPv6.
+
+| Situation | SYN order and timing |
+| --- | --- |
+| IPv6 + IPv4 both resolve | SYN to IPv6 addr #1 at t=0; if unanswered, IPv6 addr #2 after it fails; IPv4 addr #1 SYN at t=300 ms (fallback timer), IPv4 addr #2 after it fails — IPv6 attempts keep running in parallel |
+| IPv6 sub-job fails completely before 300 ms (e.g. both addresses refuse) | fallback timer cancelled; IPv4 SYN immediately (same tick as the last IPv6 failure) |
+| IPv4 only (no AAAA / lookup failed) | IPv4 SYN at t=0; no fallback timer |
+| IPv6 only (no A / lookup failed) | IPv6 SYNs strictly sequential from t=0; no fallback timer |
+| `ipv6: false` | mirrored: IPv4 SYN at t=0, IPv6 SYN at t=300 ms (or immediately if IPv4 fails first) |
+| Any address connects | first success wins; every other in-flight socket is destroyed (RST to the losers) |
+| Everything fails | error of the LAST-finishing sub-job is surfaced |
+| Host or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms) fails the connect with `ConnectTimeoutError` — it covers DNS too |
+
+There are NO per-attempt timeouts in this strategy: Chrome bounds the
+whole job, not each SYN; an unanswered SYN simply hangs until the job
+deadline.
+
+### `"happy-eyeballs-v3"` (opt-in) — what a server observes
+
+Resolution streams: the preferred family's lookup starts at t=0, the other
+family's lookup starts 50 ms later UNLESS an endpoint is already known
+(also on demand, the moment a failed attempt has no endpoint left to try).
+The first TCP attempt starts as soon as ANY endpoint is known — DNS latency
+for the preferred family no longer delays the first SYN.
+
+| Situation | SYN order and timing |
+| --- | --- |
+| Preferred DNS fast, endpoint connects | lookup at t=0, SYN at t≈0; no other lookup, no other SYN |
+| Preferred DNS slow (>50 ms) | other family's lookup SYN-ready at t=50 ms; first SYN as soon as its endpoint lands |
+| Attempt unconnected at 250 ms | marked slow; a SYN to a DIFFERENT endpoint (never a repeat) fires immediately at t_first+250 ms, in parallel with the slow attempt |
+| Attempt fails | next SYN immediately (same tick), to the next untried endpoint |
+| Endpoints of both families queued | preferred family's endpoints are picked first (the family preference) |
+| Slow attempt to the non-preferred family then CONNECTS | it wins; all other sockets destroyed; the family preference flips for the rest of this connect (Chromium: for the rest of its request group) |
+| Everything fails (both lookups done, queue empty) | the LAST TCP error (chronologically) is surfaced |
+| Both lookups fail or return nothing | `DnsResolutionError` |
+| DNS or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms) — covers DNS too |
+
+### Error surface
+
+| Failure | Surfaced as |
+| --- | --- |
+| Neither family resolves | `DnsResolutionError` (cause = preferred family's lookup error) |
+| Job deadline exceeded (DNS or a hanging SYN) | `ConnectTimeoutError` `"timed out after Nms"` |
+| All endpoints failed | chrome: LAST-finishing sub-job's error · v3: LAST TCP error |
+| `close()` during connect | transport goes `"closed"` (client_close); the pending `connect()` rejects with `TransportError` `"connect aborted: transport closed during connect"`; all attempt sockets destroyed, no late `connect` can revive it |
+
+### Deliberate divergences from Chrome
+
+- **One 10 s job deadline, not 4 minutes.** Chrome's `TransportConnectJob`
+  runs a 4-minute job timeout covering DNS and attempts; this package keeps
+  the caller's single `connectTimeoutMs` (default 10 000 ms) as that ONE
+  deadline. A crawler wants a bounded, caller-tuned connect.
+- **`ipv6: false` flips the preferred family.** Chrome always prefers IPv6;
+  here the flag chooses which family's sub-job/lookup starts first — the
+  fallback and streaming mechanics are identical.
+- **HappyEyeballsV3 is opt-in.** Chrome ships it behind a disabled-by-
+  default feature flag; the default here is the same classic chrome shape.
+- **Endpoint streaming (v3) consumes per-family `lookup` calls**, not a
+  single `lookupAll` — resolution order stays observable per family.
 
 ## Public API
 
@@ -120,7 +213,8 @@ simulation proving deadline math ignores `now()`.
 | `resolveHost()` | function | Resolve a host to an address (injectable lookup) |
 | `TcpTransport` | class | Concrete `Transport` implementation |
 | `Transport` | interface | Public contract higher layers depend on (extends `EventProvider`) |
-| `TransportOptions` | interface | Options for `connect()` (timeouts, IPv6, DNS, no-delay, events, clock) |
+| `TransportOptions` | interface | Options for `connect()` (timeouts, `connectStrategy`, IPv6, DNS, no-delay, events, clock) |
+| `ConnectStrategy` | type | `"chrome" \| "happy-eyeballs-v3"` — dual-family connect strategy (default `"chrome"`) |
 | `TransportState` | discriminated union | `connecting \| open \| closing \| closed` |
 | `CloseReason` | discriminated union | Why a transport closed (`client_close`, `remote_close`, `error`, `timeout`) |
 | `ResolvedAddress` | interface | Address family + IP returned by `resolveHost()` |
