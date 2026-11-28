@@ -13,9 +13,11 @@ import { createMockEventProvider } from "./test-helpers.js";
  * than the 50 ms resolution delay (no endpoint known), the 250 ms slow
  * mark, or the preferred family's exhaustion; the first TCP attempt as
  * soon as an endpoint is known, the 250 ms slow-attempt fan-out to a
- * different endpoint, an immediate next attempt on failure, first success
- * wins (losers destroyed), the job deadline covering DNS, and the last TCP
- * error surfaced on total failure.
+ * different endpoint, an immediate next attempt on failure, the alternate
+ * lookup deferred while a preferred endpoint is still queued, the
+ * preferred family's endpoints picked first while both queues hold
+ * endpoints, first success wins (losers destroyed), the job deadline
+ * covering DNS, and the last TCP error surfaced on total failure.
  */
 
 /** A scheduled virtual timer. The object itself is the opaque TimerHandle. */
@@ -239,7 +241,10 @@ function scriptedDns(
 
 const V6A: IPAddress = { address: "2001:db8::1", family: 6 };
 const V6B: IPAddress = { address: "2001:db8::2", family: 6 };
+const V6C: IPAddress = { address: "2001:db8::3", family: 6 };
 const V4A: IPAddress = { address: "192.0.2.10", family: 4 };
+const V4B: IPAddress = { address: "192.0.2.11", family: 4 };
+const V4C: IPAddress = { address: "192.0.2.12", family: 4 };
 
 function v3Connect(net: Net, dns: DnsResolver, clock: ManualClock, connectTimeoutMs = 5_000) {
     return connect({
@@ -341,6 +346,107 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
         await transport.close();
     });
 
+    it("both families' endpoints queued: the PREFERRED family's is picked first (default and ipv6:false)", async () => {
+        // The pick drains the preferred family's queue BEFORE any alternate
+        // endpoint dials — pinned at a pick where BOTH queues hold endpoints
+        // (the 250 ms slow mark fans out while the preferred family still
+        // has a queued endpoint beside the alternate family's), for both
+        // preference settings.
+        const clock = new ManualClock();
+        const { net, sockets, attempts } = fakeNet(clock);
+        const { dns, calls, settle } = scriptedDns(clock, {});
+        const connectPromise = v3Connect(net, dns, clock);
+
+        await drain();
+        // The PREFERRED family (IPv6 by default) is looked up first.
+        expect(calls).toEqual([{ family: 6, atMs: 0 }]);
+
+        clock.advance(50); // preferred still pending → the alternate lookup starts
+        await drain();
+        expect(calls).toEqual([
+            { family: 6, atMs: 0 },
+            { family: 4, atMs: 50 },
+        ]);
+
+        clock.advance(10); // t=60: the preferred family delivers TWO endpoints
+        settle(6, [V6A, V6B]);
+        await drain();
+        expect(attempts).toEqual([{ host: "2001:db8::1", family: 6, atMs: 60 }]);
+
+        clock.advance(40); // t=100: the alternate endpoint lands while V6B is queued
+        settle(4, [V4A]);
+        await drain();
+        expect(attempts).toHaveLength(1); // the running attempt is not slow: no pick
+
+        clock.advance(210); // t=310: the attempt turns SLOW → the next pick
+        await drain();
+        // Both queues hold endpoints (V6B and V4A): the PREFERRED family's
+        // V6B dials; the alternate family's V4A stays queued.
+        expect(calls).toHaveLength(2);
+        expect(attempts).toEqual([
+            { host: "2001:db8::1", family: 6, atMs: 60 },
+            { host: "2001:db8::2", family: 6, atMs: 310 },
+        ]);
+
+        sockets[1]!.emit("connect");
+        const transport = await connectPromise;
+        expect(transport.state.state).toBe("open");
+        expect(sockets[0]!.socket.destroyed).toBe(true); // the slow loser destroyed
+        expect(clock.pendingCount).toBe(0);
+        await transport.close();
+
+        // The ipv6:false mirror: IPv4 is the preferred family, looked up
+        // first, and the same both-queues pick dials the QUEUED IPv4
+        // endpoint — not the queued IPv6 one.
+        const clockB = new ManualClock();
+        const { net: netB, sockets: socketsB, attempts: attemptsB } = fakeNet(clockB);
+        const { dns: dnsB, calls: callsB, settle: settleB } = scriptedDns(clockB, {});
+        const connectPromiseB = connect({
+            host: "example.com",
+            port: 443,
+            connectStrategy: "happy-eyeballs-v3",
+            ipv6: false,
+            net: netB,
+            dns: dnsB,
+            events: createMockEventProvider(),
+            clock: clockB,
+        });
+
+        await drain();
+        expect(callsB).toEqual([{ family: 4, atMs: 0 }]); // IPv4 looked up first
+
+        clockB.advance(50);
+        await drain();
+        expect(callsB).toEqual([
+            { family: 4, atMs: 0 },
+            { family: 6, atMs: 50 },
+        ]);
+
+        clockB.advance(10); // t=60: IPv4 delivers TWO endpoints
+        settleB(4, [V4B, V4C]);
+        await drain();
+        expect(attemptsB).toEqual([{ host: "192.0.2.11", family: 4, atMs: 60 }]);
+
+        clockB.advance(40); // t=100: the IPv6 endpoint lands while V4C is queued
+        settleB(6, [V6C]);
+        await drain();
+        expect(attemptsB).toHaveLength(1);
+
+        clockB.advance(210); // t=310: SLOW → both queues hold endpoints
+        await drain();
+        expect(attemptsB).toEqual([
+            { host: "192.0.2.11", family: 4, atMs: 60 },
+            { host: "192.0.2.12", family: 4, atMs: 310 }, // the PREFERRED family's
+        ]);
+
+        socketsB[1]!.emit("connect");
+        const transportB = await connectPromiseB;
+        expect(transportB.state.state).toBe("open");
+        expect(socketsB[0]!.socket.destroyed).toBe(true);
+        expect(clockB.pendingCount).toBe(0);
+        await transportB.close();
+    });
+
     it("black-holed preferred endpoint: the 250 ms slow mark starts the alternate lookup, whose endpoint dials in parallel and wins", async () => {
         // The primary black-hole case HEv3 exists for: ONE fast preferred
         // endpoint, its SYN never answered. Chrome has both families'
@@ -406,6 +512,56 @@ describe("happy-eyeballs-v3 strategy (opt-in)", () => {
         sockets[1]!.emit("connect");
         const transport = await connectPromise;
         expect(transport.state.state).toBe("open");
+        await transport.close();
+    });
+
+    it("a preferred refusal with an endpoint STILL QUEUED does NOT start the alternate lookup", async () => {
+        // The exhaustion trigger's negative half: a refusal that still has a
+        // preferred endpoint queued retries WITHIN the preferred family and
+        // must not race the other family yet — the alternate lookup starts
+        // only when the failed attempt had NO preferred endpoint left.
+        const clock = new ManualClock();
+        const { net, sockets, attempts } = fakeNet(clock);
+        const { dns, calls, settle } = scriptedDns(clock, {});
+        const connectPromise = v3Connect(net, dns, clock);
+
+        await drain();
+        settle(6, [V6A, V6B]); // t=0: TWO preferred endpoints
+        await drain();
+        expect(attempts).toEqual([{ host: "2001:db8::1", family: 6, atMs: 0 }]);
+        expect(calls).toEqual([{ family: 6, atMs: 0 }]);
+
+        sockets[0]!.emit("error", new Error("ECONNREFUSED-v6a"));
+        await drain();
+        // V6B is still queued: the retry stays in the preferred family and
+        // the alternate lookup is NOT started (exhaustion not reached).
+        expect(attempts).toEqual([
+            { host: "2001:db8::1", family: 6, atMs: 0 },
+            { host: "2001:db8::2", family: 6, atMs: 0 },
+        ]);
+        expect(calls).toEqual([{ family: 6, atMs: 0 }]);
+
+        sockets[1]!.emit("error", new Error("ECONNREFUSED-v6b"));
+        await drain();
+        // The LAST preferred endpoint refused (queue empty): the alternate
+        // lookup starts IMMEDIATELY — starting it IS the next attempt.
+        expect(calls).toEqual([
+            { family: 6, atMs: 0 },
+            { family: 4, atMs: 0 },
+        ]);
+
+        settle(4, [V4A]);
+        await drain();
+        expect(attempts.map((attempt) => attempt.host)).toEqual([
+            "2001:db8::1",
+            "2001:db8::2",
+            "192.0.2.10",
+        ]);
+
+        sockets[2]!.emit("connect");
+        const transport = await connectPromise;
+        expect(transport.state.state).toBe("open");
+        expect(clock.pendingCount).toBe(0);
         await transport.close();
     });
 
