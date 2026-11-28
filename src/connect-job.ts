@@ -65,18 +65,28 @@ export const IPV6_FALLBACK_TIME_MS = 300;
 
 /**
  * HappyEyeballsV3 resolution delay (Chromium 140,
- * `net/http/http_stream_pool_attempt_manager.cc`): the non-preferred
- * family's DNS lookup starts this many milliseconds after the preferred
- * family's lookup, unless the preferred lookup has already produced an
- * endpoint.
+ * `net/dns/dns_task_results_manager.cc:78-82`, `kResolutionDelay`, citing
+ * the IETF HEv3 draft's configurable values): the non-preferred family's
+ * DNS lookup starts this many milliseconds after the preferred family's
+ * lookup, unless the preferred lookup has already produced an endpoint.
+ * Chrome itself puts BOTH families' queries in flight from the start — the
+ * 50 ms delay only gates how long it WAITS for the alternate answer before
+ * acting on the preferred one (`resolution_delay_timer_` armed at
+ * `dns_task_results_manager.cc:237` → `OnAaaaResolutionTimedout` at
+ * :280-284), so here it doubles as the latest start of the alternate lookup.
  */
 export const HEV3_RESOLUTION_DELAY_MS = 50;
 
 /**
  * HappyEyeballsV3 attempt delay (Chromium 140,
- * `net/http/http_stream_pool_attempt_manager.cc`): an attempt still
- * unconnected after this many milliseconds is marked slow, and another
- * attempt to a DIFFERENT endpoint starts in parallel.
+ * `net/http/http_stream_pool.h:101-102`, `kDefaultConnectionAttemptDelay`,
+ * exposed as the `kHappyEyeballsV3` feature param `connection_attempt_delay`
+ * in `http_stream_pool.cc:72-77` and consumed as each TCP attempt's slow
+ * timer in `http_stream_pool_tcp_based_attempt.cc:156-160`): an attempt
+ * still unconnected after this many milliseconds is marked slow, and
+ * another attempt to a DIFFERENT endpoint starts in parallel — the
+ * `OnTcpBasedAttemptSlow` → `MaybeAttemptTcpBased(exclude_ip_endpoint)`
+ * mechanism at `net/http/http_stream_pool_attempt_manager.cc:787-807`.
  */
 export const HEV3_ATTEMPT_DELAY_MS = 250;
 

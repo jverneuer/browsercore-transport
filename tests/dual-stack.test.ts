@@ -6,7 +6,9 @@ import type { TransportOptions } from "../src/types.js";
 import { createMockEventProvider } from "./test-helpers.js";
 
 /**
- * Dual-stack resolution + connect fallback (happy-eyeballs-style sequential).
+ * Dual-stack resolution + connect fallback (the default chrome strategy:
+ * full resolution first, per-family sub-jobs joined by the 300 ms fallback
+ * timer, strictly sequential within a family).
  *
  * The historical behavior resolved a SINGLE address for ONE family chosen by
  * the `ipv6` preference — a host without an AAAA record failed outright under
@@ -257,10 +259,12 @@ describe("connect dual-stack fallback", () => {
         await transport.close();
     });
 
-    it("falls back when the first candidate black-holes (connect timeout)", async () => {
-        // IPv6 resolves, SYN never answered — the non-final attempt is capped
-        // well below the connect budget so the fallback stays useful in
-        // real time. Local loopback server must still be reached quickly.
+    it("starts the 300ms family fallback in parallel when the first candidate black-holes", async () => {
+        // IPv6 resolves, SYN never answered — there is NO per-attempt
+        // timeout: the hanging IPv6 SYN keeps running while the 300 ms
+        // family-fallback timer starts the IPv4 sub-job in parallel, and
+        // first success wins. Local loopback server must still be reached
+        // quickly.
         const { net, attempts } = fakeNet((_host, family) => (family === 6 ? "hang" : "connect"));
         const dns = familyDns({
             6: [{ address: "2001:db8::1", family: 6 }],

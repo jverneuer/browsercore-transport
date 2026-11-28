@@ -57,9 +57,13 @@ export type TransportId = string & { __brand: "TransportId" };
  *   fallback timer (or immediately when the preferred sub-job fails first).
  * - `"happy-eyeballs-v3"` — opt-in. Chrome's HappyEyeballsV3 experiment
  *   (`net/base/features.cc:86-89`, disabled by default in Chrome):
- *   streaming per-family lookups with a 50 ms resolution delay, the first
- *   TCP attempt as soon as any endpoint is known, and a 250 ms slow-attempt
- *   threshold that starts a parallel attempt to a different endpoint.
+ *   streaming per-family lookups — the other family's lookup starts no
+ *   later than the 50 ms resolution delay (dns_task_results_manager.cc:78-82),
+ *   the 250 ms slow mark of a running attempt, or the exhaustion of the
+ *   preferred family's endpoints — with the first TCP attempt as soon as
+ *   any endpoint is known, and a slow attempt (250 ms,
+ *   `net/http/http_stream_pool.h:101-102`) spawning a parallel attempt to
+ *   a different endpoint.
  */
 export type ConnectStrategy = "chrome" | "happy-eyeballs-v3";
 
