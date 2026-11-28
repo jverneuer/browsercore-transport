@@ -30,7 +30,7 @@ import { createDeferred } from "./deferred.js";
 import { createDrainQueue } from "./drain.js";
 import { createTransportTimers } from "./timers.js";
 import { resolveHost } from "./resolve.js";
-import { startConnectJob } from "./connect-job.js";
+import { startConnectJob, type ConnectJob, type ConnectJobOutcome } from "./connect-job.js";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_IPV6 = true;
@@ -99,6 +99,8 @@ export class TcpTransport implements Transport {
     private pendingRead: Deferred<Uint8Array> | undefined;
     private timers!: TransportTimers;
     private drain!: DrainQueue;
+    /** The connect job driving DNS + attempts while `state` is "connecting". */
+    private connectJob: ConnectJob | undefined;
 
     // -------------------------------------------------------------------------
     // EventProvider delegation — decouples the transport from any specific
@@ -245,7 +247,19 @@ export class TcpTransport implements Transport {
             preferIpv6: ipv6,
             connectTimeoutMs,
         });
-        const outcome = await job.done;
+        this.connectJob = job;
+        let outcome: ConnectJobOutcome;
+        try {
+            outcome = await job.done;
+        } finally {
+            this.connectJob = undefined;
+        }
+        // Defense in depth: if close() raced the winning socket in, the
+        // transport must never come back to "open" — drop the late socket.
+        if (this._state.state !== "connecting") {
+            outcome.socket.destroy();
+            throw new TransportError("connect aborted: transport closed during connect");
+        }
         this.socket = outcome.socket;
         this._wireSession(outcome.socket);
         this.transition({ state: "open" });
@@ -415,6 +429,13 @@ export class TcpTransport implements Transport {
      * resolves immediately. The `reason` is recorded in the final
      * {@link TransportState} and emitted for observers.
      *
+     * Calling `close` while the transport is still `"connecting"` CANCELS the
+     * connect: the connect job is aborted (every in-flight attempt socket
+     * destroyed, every job timer disarmed), the state goes straight to
+     * `"closed"` with the given reason, and the pending `connect()` promise
+     * rejects — a late socket `connect` event can never move a closed
+     * transport back to `"open"`.
+     *
      * @param reason - Why the transport is being closed. Defaults to `{ kind: "client_close" }`.
      * @returns A promise that resolves once the socket has fully closed.
      *
@@ -423,6 +444,18 @@ export class TcpTransport implements Transport {
     public close(reason?: CloseReason): Promise<void> {
         const effectiveReason: CloseReason = reason ?? { kind: "client_close" };
         if (this.state.state === "closed" || this.state.state === "closing") {
+            return Promise.resolve();
+        }
+        if (this.state.state === "connecting") {
+            // Cancellation, not a graceful half-close: nothing has connected,
+            // so there is nothing to end() — destroy the attempts and stop
+            // the job. The rejected `connect()` promise surfaces the abort.
+            this.transition({ state: "closed", reason: effectiveReason });
+            const job = this.connectJob;
+            this.connectJob = undefined;
+            if (job) {
+                job.cancel(new TransportError("connect aborted: transport closed during connect"));
+            }
             return Promise.resolve();
         }
         this.transition({ state: "closing" });
