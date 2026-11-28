@@ -35,10 +35,6 @@
  *   preference for the rest of this connect; on total failure the LAST TCP
  *   error is surfaced.
  *
- *   NOTE: the v3 runner lands with its own commit (opt-in by contract — the
- *   default never changes); until it arrives every strategy value follows
- *   the `"chrome"` path (see the dispatch note in `startConnectJob`).
- *
  * There are deliberately NO per-attempt timeouts: the single job-deadline
  * timer is what kills a hanging DNS lookup or a hanging attempt (Chrome's
  * one-connect-job-timeout shape). Deliberate divergence from Chrome: Chrome
@@ -51,8 +47,8 @@
  * transport back to `"open"`.
  */
 
-import type { Clock, DnsResolver, Net, Socket, TimerHandle } from "@browsercore/contracts";
-import { ConnectTimeoutError, TransportError, ensureTransportError } from "./errors.js";
+import type { Clock, DnsResolver, IPAddress, Net, Socket, TimerHandle } from "@browsercore/contracts";
+import { ConnectTimeoutError, DnsResolutionError, TransportError, ensureTransportError } from "./errors.js";
 import { resolveHostCandidates } from "./resolve.js";
 import type { ConnectStrategy, ResolvedAddress } from "./types.js";
 
@@ -64,6 +60,36 @@ import type { ConnectStrategy, ResolvedAddress } from "./types.js";
  * once it has fired; the first connected socket wins.
  */
 export const IPV6_FALLBACK_TIME_MS = 300;
+
+/**
+ * HappyEyeballsV3 resolution delay (Chromium 140,
+ * `net/http/http_stream_pool_attempt_manager.cc`): the non-preferred
+ * family's DNS lookup starts this many milliseconds after the preferred
+ * family's lookup, unless the preferred lookup has already produced an
+ * endpoint.
+ */
+export const HEV3_RESOLUTION_DELAY_MS = 50;
+
+/**
+ * HappyEyeballsV3 attempt delay (Chromium 140,
+ * `net/http/http_stream_pool_attempt_manager.cc`): an attempt still
+ * unconnected after this many milliseconds is marked slow, and another
+ * attempt to a DIFFERENT endpoint starts in parallel.
+ */
+export const HEV3_ATTEMPT_DELAY_MS = 250;
+
+/**
+ * Strategy-side view of one running HappyEyeballsV3 attempt (no socket
+ * handle — the job tracks sockets separately, so a Net adapter that throws
+ * synchronously needs no placeholder record).
+ */
+interface Attempt {
+    readonly address: ResolvedAddress;
+    /** Unconnected for longer than the attempt delay (250 ms). */
+    slow: boolean;
+    /** The slow marking already spawned its parallel attempt. */
+    parallelStarted: boolean;
+}
 
 /** Configuration for one connect job — everything it may touch. */
 export interface ConnectJobConfig {
@@ -293,23 +319,27 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
         settleFailure(new ConnectTimeoutError(host, port, config.connectTimeoutMs));
     });
 
-    // Chrome's default shape: resolve the host FULLY, then dial. A lookup
-    // that settles after the deadline is ignored (the `settled` guard).
-    // NOTE: the opt-in "happy-eyeballs-v3" streaming strategy arrives with
-    // its own change; until then every strategy value follows this path.
-    const resolveFully = async (): Promise<void> => {
-        try {
-            const candidates = await resolveHostCandidates(host, config.preferIpv6, dns);
-            if (!settled) {
-                runChrome(candidates);
+    if (config.strategy === "happy-eyeballs-v3") {
+        // Opt-in Chrome experiment: streaming per-family lookups, the first
+        // TCP attempt as soon as any endpoint is known.
+        runHappyEyeballs();
+    } else {
+        // Chrome's default shape: resolve the host FULLY, then dial. A lookup
+        // that settles after the deadline is ignored (the `settled` guard).
+        const resolveFully = async (): Promise<void> => {
+            try {
+                const candidates = await resolveHostCandidates(host, config.preferIpv6, dns);
+                if (!settled) {
+                    runChrome(candidates);
+                }
+            } catch (err) {
+                if (!settled) {
+                    settleFailure(ensureTransportError(err));
+                }
             }
-        } catch (err) {
-            if (!settled) {
-                settleFailure(ensureTransportError(err));
-            }
-        }
-    };
-    void resolveFully();
+        };
+        void resolveFully();
+    }
 
     // -------------------------------------------------------------------------
     // Strategy: "chrome" — per-family sub-jobs, strictly sequential within a
@@ -390,6 +420,211 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
                 // the job's surfaced error.
                 settleFailure(lastError);
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Strategy: "happy-eyeballs-v3" (opt-in) — streaming lookups, eager first
+    // attempt, 250 ms slow-attempt parallel fan-out, preference flip on slow
+    // success, last TCP error surfaced on total failure.
+    // -------------------------------------------------------------------------
+
+    function runHappyEyeballs(): void {
+        const preferredFamily: 4 | 6 = config.preferIpv6 ? 6 : 4;
+        const alternateFamily: 4 | 6 = config.preferIpv6 ? 4 : 6;
+        /**
+         * Flips when a slow attempt to the OTHER family wins (Chromium: for
+         * the rest of the request group; here for the rest of this connect —
+         * every endpoint choice made after the flip reads this preference).
+         */
+        let familyPreference: 4 | 6 = preferredFamily;
+
+        /** Known, not-yet-attempted endpoints, per family in delivery order. */
+        const queued: Record<4 | 6, ResolvedAddress[]> = { 4: [], 6: [] };
+        const queuedAddresses = new Set<string>();
+        const attemptedAddresses = new Set<string>();
+        const inFlightAddresses = new Set<string>();
+        const runningAttempts = new Set<Attempt>();
+        let lastTcpError: Error | undefined;
+        let preferredLookupError: Error | undefined;
+        let preferredLookupDone = false;
+        let alternateLookupDone = false;
+        let alternateLookupStarted = false;
+
+        const queuedCount = (): number => queued[4].length + queued[6].length;
+        /** An endpoint is "known" once any address arrived or an attempt runs. */
+        const endpointKnown = (): boolean => queuedCount() > 0 || runningAttempts.size > 0;
+
+        const startAlternateLookup = (): void => {
+            if (alternateLookupStarted) {
+                return;
+            }
+            alternateLookupStarted = true;
+            void issueLookup(alternateFamily);
+        };
+
+        /** One per-family lookup, streamed: endpoints feed attempts on arrival. */
+        async function issueLookup(family: 4 | 6): Promise<void> {
+            try {
+                const addresses = await dns.lookup(host, family);
+                if (family === preferredFamily) {
+                    preferredLookupDone = true;
+                } else {
+                    alternateLookupDone = true;
+                }
+                if (settled) {
+                    return; // lookup settled after the deadline — ignored
+                }
+                onLookupAddresses(family, addresses);
+            } catch (err) {
+                if (family === preferredFamily) {
+                    preferredLookupDone = true;
+                    preferredLookupError = ensureTransportError(err);
+                } else {
+                    alternateLookupDone = true;
+                }
+                if (settled) {
+                    return; // lookup settled after the deadline — ignored
+                }
+                maybeFailJob();
+            }
+        }
+
+        // HappyEyeballsV3 resolution delay: the other family's lookup starts
+        // only if the preferred lookup has not produced an endpoint by now.
+        arm(HEV3_RESOLUTION_DELAY_MS, () => {
+            if (!endpointKnown()) {
+                startAlternateLookup();
+            }
+        });
+
+        void issueLookup(preferredFamily);
+
+        function onLookupAddresses(family: 4 | 6, addresses: readonly IPAddress[]): void {
+            const bucket = queued[family];
+            for (const entry of addresses) {
+                // A resolver that ignores the requested family (e.g. the
+                // Workers edge passthrough) answers both lookups with the
+                // same address — dedupe so it yields exactly ONE endpoint.
+                if (
+                    queuedAddresses.has(entry.address) ||
+                    attemptedAddresses.has(entry.address) ||
+                    inFlightAddresses.has(entry.address)
+                ) {
+                    continue;
+                }
+                queuedAddresses.add(entry.address);
+                bucket.push({ address: entry.address, family: (entry.family || family) as 4 | 6 });
+            }
+            maybeStartAttempts();
+            maybeFailJob();
+        }
+
+        /** The family-preference pick: the preferred family's queue first. */
+        function pickNextEndpoint(): ResolvedAddress | undefined {
+            const alternateQueue = queued[familyPreference === 6 ? 4 : 6];
+            const pickFrom = queued[familyPreference].length > 0 ? queued[familyPreference] : alternateQueue;
+            const next = pickFrom.shift();
+            if (next !== undefined) {
+                queuedAddresses.delete(next.address);
+                attemptedAddresses.add(next.address);
+            }
+            return next;
+        }
+
+        function maybeStartAttempts(): void {
+            for (;;) {
+                if (runningAttempts.size === 0) {
+                    // The first TCP attempt starts as soon as an endpoint is
+                    // known; further attempts follow immediately on failure.
+                    const next = queuedCount() > 0 ? pickNextEndpoint() : undefined;
+                    if (next === undefined) {
+                        return;
+                    }
+                    void driveAttempt(next);
+                    continue;
+                }
+                // Attempts are running: only an attempt that just turned slow
+                // without having spawned its parallel response justifies
+                // another one — to a DIFFERENT endpoint (queues never contain
+                // in-flight addresses, so any queued endpoint differs).
+                const slowPending = [...runningAttempts].find(
+                    (candidate) => candidate.slow && !candidate.parallelStarted,
+                );
+                if (slowPending === undefined || queuedCount() === 0) {
+                    return;
+                }
+                const next = pickNextEndpoint();
+                if (next === undefined) {
+                    return;
+                }
+                slowPending.parallelStarted = true;
+                void driveAttempt(next);
+            }
+        }
+
+        /** One v3 attempt: bookkeeping + the 250 ms slow-attempt threshold. */
+        async function driveAttempt(address: ResolvedAddress): Promise<void> {
+            const attempt: Attempt = { address, slow: false, parallelStarted: false };
+            runningAttempts.add(attempt);
+            inFlightAddresses.add(address.address);
+
+            const slowTimer = arm(HEV3_ATTEMPT_DELAY_MS, () => {
+                attempt.slow = true;
+                maybeStartAttempts();
+            });
+
+            try {
+                const socket = await startAttempt(address);
+                disarm(slowTimer);
+                runningAttempts.delete(attempt);
+                inFlightAddresses.delete(address.address);
+                // A slow attempt that then succeeds flips the family
+                // preference for the rest of this connect.
+                if (attempt.slow && address.family !== familyPreference) {
+                    familyPreference = address.family;
+                }
+                settleSuccess(socket, address);
+            } catch (err) {
+                disarm(slowTimer);
+                runningAttempts.delete(attempt);
+                inFlightAddresses.delete(address.address);
+                lastTcpError = ensureTransportError(err);
+                if (settled) {
+                    return;
+                }
+                // Failed attempt → immediately another attempt. With no
+                // endpoint queued and the other lookup never started,
+                // starting it IS the next attempt.
+                if (!alternateLookupStarted && queuedCount() === 0) {
+                    startAlternateLookup();
+                }
+                maybeStartAttempts();
+                maybeFailJob();
+            }
+        }
+
+        /**
+         * Total failure: both lookups settled, no endpoint queued, no attempt
+         * running — surface the LAST TCP error, or the DNS error when no
+         * endpoint ever arrived.
+         */
+        function maybeFailJob(): void {
+            if (runningAttempts.size > 0 || queuedCount() > 0) {
+                return;
+            }
+            if (!(preferredLookupDone && alternateLookupDone)) {
+                return;
+            }
+            if (lastTcpError !== undefined) {
+                settleFailure(lastTcpError);
+                return;
+            }
+            settleFailure(
+                new DnsResolutionError(host, {
+                    cause: preferredLookupError ?? new Error("DNS lookup returned no addresses"),
+                }),
+            );
         }
     }
 

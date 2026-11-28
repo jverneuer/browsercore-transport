@@ -598,6 +598,26 @@ describe("chrome connect strategy (default)", () => {
         await transport.close();
     });
 
+    it("never dials a queued same-family address after the job settled", async () => {
+        const clock = new ManualClock();
+        const { net, sockets, attempts } = fakeNet();
+        // IPv6 hangs with a SECOND address queued; IPv4 wins at the fallback;
+        // the v6 hang then fails (destroyed) — the sub-job must stop, never
+        // dialing V6B.
+        const dns = fixedDns({ 6: [V6A, V6B], 4: [V4A] });
+        const connectPromise = dualStackConnect(net, dns, clock);
+
+        await drain();
+        clock.advance(300);
+        await drain();
+        sockets[1]!.emit("connect"); // IPv4 wins; the v6 hang is destroyed
+        const transport = await connectPromise;
+        expect(transport.state.state).toBe("open");
+        expect(attempts.map((a) => a.host)).toEqual(["2001:db8::1", "192.0.2.10"]);
+        expect(sockets[0]!.socket.destroyed).toBe(true);
+        await transport.close();
+    });
+
     it("survives an adapter whose destroy() throws synchronously", async () => {
         const clock = new ManualClock();
         const throwingDestroy = new FakeSocket();
