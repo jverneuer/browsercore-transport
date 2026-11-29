@@ -8,11 +8,19 @@
  * (Chrome's "resolve the host fully" shape), otherwise two per-family
  * lookups awaited together — and orders candidates preferred-family first,
  * resolver order preserved within each family.
+ *
+ * An IP-LITERAL host never reaches the resolver: a literal is an address,
+ * not a name, and Chrome dials it directly (no `getaddrinfo` roundtrip, no
+ * ENOTFOUND). `parseIpLiteralAddress` recognizes the bare forms and the
+ * bracketed WHATWG IPv6 hostname (`[::1]`) and yields the dialable bare
+ * address with its family; both entry points return that single candidate
+ * unchanged.
  */
 
 import type { DnsResolver, IPAddress } from "@browsercore/contracts";
 import type { ResolvedAddress } from "./types.js";
 import { DnsResolutionError } from "./errors.js";
+import { parseIpLiteralAddress } from "./ip-literal.js";
 
 /**
  * Normalize one resolver answer into a {@link ResolvedAddress}.
@@ -103,6 +111,11 @@ export function resolveHost(
     ipv6: boolean,
     dns: DnsResolver,
 ): Promise<ResolvedAddress> {
+    // An IP literal IS the answer — dial it, never resolve it (#67).
+    const literal = parseIpLiteralAddress(host);
+    if (literal !== undefined) {
+        return Promise.resolve(literal);
+    }
     const family = ipv6 ? 6 : 4;
     return dns.lookup(host, family).then(
         (addresses) => {
@@ -148,6 +161,12 @@ export async function resolveHostCandidates(
     ipv6: boolean,
     dns: DnsResolver,
 ): Promise<ResolvedAddress[]> {
+    // An IP literal IS the answer — one candidate, dialled directly, the
+    // resolver never consulted (#67).
+    const literal = parseIpLiteralAddress(host);
+    if (literal !== undefined) {
+        return [literal];
+    }
     const preferred: 4 | 6 = ipv6 ? 6 : 4;
     const alternate: 4 | 6 = ipv6 ? 4 : 6;
 

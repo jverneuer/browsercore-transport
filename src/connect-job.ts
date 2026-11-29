@@ -43,6 +43,13 @@
  * bounds the whole job at 4 minutes; here the caller's `connectTimeoutMs`
  * (default 10 s) is that one deadline — see {@link ConnectJobConfig}.
  *
+ * An IP-LITERAL host (IPv4 dotted-quad; IPv6 bare or in the bracketed WHATWG
+ * URL form) is DIALLED DIRECTLY in both strategies — Chrome never resolves an
+ * address (`net/socket/transport_connect_job.cc` resolves names only), and a
+ * bracketed literal handed to a resolver fails with `getaddrinfo ENOTFOUND`.
+ * The resolver is not called at all; the bracket wrapper is stripped before
+ * the socket dial.
+ *
  * The job is the ONLY place that opens sockets pre-connect. Session event
  * wiring happens in `TcpTransport` once, for the winning socket, so a
  * losing sub-job's socket has no handlers that could move a closed
@@ -51,6 +58,7 @@
 
 import type { Clock, DnsResolver, IPAddress, Net, Socket, TimerHandle } from "@browsercore/contracts";
 import { ConnectTimeoutError, DnsResolutionError, TransportError, ensureTransportError } from "./errors.js";
+import { parseIpLiteralAddress } from "./ip-literal.js";
 import { resolveHostCandidates } from "./resolve.js";
 import type { ConnectStrategy, ResolvedAddress } from "./types.js";
 
@@ -496,6 +504,20 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
                 }
                 maybeFailJob();
             }
+        }
+
+        // An IP literal is dialled directly — no lookups run at all (Chrome
+        // never resolves an address, #67): the single endpoint is queued as
+        // if BOTH lookups had answered with it, and the attempt machinery
+        // below takes over (a failed attempt surfaces the TCP error, never a
+        // DNS error). No resolution-delay timer is armed — there is no
+        // alternate lookup to start.
+        const literal = parseIpLiteralAddress(config.host);
+        if (literal !== undefined) {
+            preferredLookupDone = true;
+            alternateLookupDone = true;
+            onLookupAddresses(literal.family, [literal]);
+            return;
         }
 
         // HappyEyeballsV3 resolution delay: the other family's lookup starts
