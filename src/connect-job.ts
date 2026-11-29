@@ -506,16 +506,19 @@ export function startConnectJob(config: ConnectJobConfig): ConnectJob {
             }
         }
 
-        // An IP literal is dialled directly — no lookups run at all (Chrome
-        // never resolves an address, #67): the single endpoint is queued as
-        // if BOTH lookups had answered with it, and the attempt machinery
-        // below takes over (a failed attempt surfaces the TCP error, never a
-        // DNS error). No resolution-delay timer is armed — there is no
-        // alternate lookup to start.
+        // An IP literal is dialled directly — no lookups run at all, EVER
+        // (Chrome never resolves an address, #67): the single endpoint is
+        // queued as if BOTH lookups had answered with it, the alternate
+        // lookup is marked STARTED so the slow-mark and failure paths can
+        // never reach for the resolver, and the attempt machinery below
+        // takes over (a failed attempt surfaces the TCP error, never a DNS
+        // error). No resolution-delay timer is armed — there is no alternate
+        // lookup to start.
         const literal = parseIpLiteralAddress(config.host);
         if (literal !== undefined) {
             preferredLookupDone = true;
             alternateLookupDone = true;
+            alternateLookupStarted = true;
             onLookupAddresses(literal.family, [literal]);
             return;
         }
