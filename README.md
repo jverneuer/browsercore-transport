@@ -54,8 +54,8 @@ and the 250 ms slow-attempt threshold (happy-eyeballs-v3), idle eviction,
 the per-read deadline — and every timestamp it mints (correlation ids) runs
 through the **canonical `Clock` contract** from `@browsercore/contracts`
 (`src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
-contract supersedes the former package-local clock shapes in
-tls/http1/http2/http3/quic.
+contract is the single time contract across the stack
+(tls/http1/http2/http3/quic).
 
 ```ts
 export interface Clock {
@@ -70,8 +70,8 @@ export interface Clock {
 Pass `clock` in `TransportOptions` (both `connect()` and
 `TcpTransport.create()` accept it). Omit it and the transport runs on the
 exported `systemClock` default, which delegates to the platform globals
-(`Date.now()`, `performance.now()`, `setTimeout`), behavior identical to
-earlier versions. Composition roots that assemble a `Platform` can thread
+(`Date.now()`, `performance.now()`, `setTimeout`). Composition roots that
+assemble a `Platform` can thread
 `platform.time` straight through: the field is already the `Clock` contract.
 
 Unit contract honored throughout this package:
@@ -83,10 +83,9 @@ Unit contract honored throughout this package:
   timeout early nor stretch the budget.
 - **`now()` only where wall time is semantically required**, for correlation-id
   minting (`connect()` ids are `transport_${clock.now().toString(36)}`).
-- **`TimerHandle` is opaque**: timer tokens are `object`, killing what the
-  runtime-coupling audit flagged as the polyrepo's only `NodeJS.Timeout`
-  leak into published `.d.ts` (`src/timers.ts` used to annotate its handles
-  with it).
+- **`TimerHandle` is opaque**: timer tokens are `object`, never a runtime
+  timer type — no `NodeJS.Timeout` (or equivalent) leaks into the published
+  `.d.ts`.
 
 ### Deterministic testing
 
@@ -109,7 +108,7 @@ clock.advance(4_999);               // still pending, exactly
 clock.advance(1);                   // ConnectTimeoutError, "timed out after 5000ms"
 ```
 
-The package's own suite exercises both sides: the pre-existing tests run on
+The package's own suite exercises both sides: the rest of the suite runs on
 the default `systemClock` (real platform timers), while
 `tests/deterministic-clock.test.ts` drives the connect deadline,
 cancellation, idle eviction, and read deadlines at exact virtual deadlines,
@@ -168,8 +167,8 @@ Resolution streams: the preferred family's lookup starts at t=0; the other
 family's lookup starts no later than the earliest of — the 50 ms resolution
 delay (when no endpoint is known yet), the 250 ms slow mark of a running
 attempt, or the moment a failed attempt has no preferred endpoint left to
-try. The first TCP attempt starts as soon as ANY endpoint is known — DNS
-latency for the preferred family no longer delays the first SYN.
+try. The first TCP attempt starts as soon as ANY endpoint is known — the first
+SYN waits only for the first known endpoint, not for resolution to complete.
 
 | Situation | SYN order and timing |
 | --- | --- |
@@ -212,18 +211,24 @@ latency for the preferred family no longer delays the first SYN.
 | --- | --- | --- |
 | `connect()` | function | Resolve DNS and establish a TCP transport |
 | `resolveHost()` | function | Resolve a host to an address (injectable lookup) |
+| `resolveHostCandidates()` | function | Resolve a host to EVERY address of both families, preferred family first (one `lookupAll` when provided, else two awaited `lookup` calls) |
 | `TcpTransport` | class | Concrete `Transport` implementation |
 | `Transport` | interface | Public contract higher layers depend on (extends `EventProvider`) |
+| `StreamTransport` / `DatagramTransport` | types | Reliable ordered byte stream (alias of the canonical `Transport`) and datagram transport, re-exported from `@browsercore/contracts` |
 | `TransportOptions` | interface | Options for `connect()` (timeouts, `connectStrategy`, IPv6, DNS, no-delay, events, clock) |
 | `ConnectStrategy` | type | `"chrome" \| "happy-eyeballs-v3"` — dual-family connect strategy (default `"chrome"`) |
 | `TransportState` | discriminated union | `connecting \| open \| closing \| closed` |
 | `CloseReason` | discriminated union | Why a transport closed (`client_close`, `remote_close`, `error`, `timeout`) |
 | `ResolvedAddress` | interface | Address family + IP returned by `resolveHost()` |
 | `TransportError` | class | Base typed error (with `details` and `cause`) |
+| `ensureTransportError()` | function | Narrow a caught error to a typed `TransportError`, wrapping foreign errors |
 | `ConnectTimeoutError` | class | Connection timed out |
 | `DnsResolutionError` | class | DNS lookup failed |
 | `IdleTimeoutError` | class | No data flowed within the idle timeout |
 | `ReadTimeoutError` | class | A `read()` saw no data within the per-read timeout |
+| `DeterministicRandom` / `createRandomSource()` | class / function | Injectable `RandomSource` for downstream protocol layers — `DeterministicRandom` is a seeded xorshift32 for repeatable tests, NOT cryptographically secure; the default source uses Web Crypto |
+| `createTypedEventEmitter()` | function | Typed event surface over an injected `EventProvider` (backend stays swappable) |
+| `Net` / `Socket` / `DnsResolver` / `ConnectOptions` / `IPAddress` | interfaces (re-export) | Platform adapter contracts re-exported from `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock`, platform globals (`Date.now`, `performance.now`, `setTimeout`) |
 | `Clock` / `TimerHandle` | interface / type | Canonical time contract re-exported from `@browsercore/contracts` |
 
@@ -232,6 +237,7 @@ latency for the preferred family no longer delays the first SYN.
 
 ```
 @browsercore/transport
+├── @browsercore/contracts  (interfaces only: Net, DnsResolver, Clock, EventProvider, Transport)
 ├── node:net   (injected via TransportOptions.net)
 ├── node:dns   (injected via TransportOptions.dns)
 ├── (event backend injected via TransportOptions.events, no node:events import)
@@ -261,7 +267,8 @@ Every higher networking layer communicates with the network exclusively through 
 
 ## Documentation
 
-Full API documentation (generated from TSDoc annotations): [docs/README.md](docs/README.md)
+Full API documentation is generated from the TSDoc annotations with
+`npm run docs` (TypeDoc + typedoc-plugin-markdown, output in `docs/`).
 
 ## Contributing
 
