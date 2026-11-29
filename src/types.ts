@@ -75,7 +75,13 @@ export type ConnectStrategy = "chrome" | "happy-eyeballs-v3";
  * injected by the application entrypoint (e.g. browsersmith).
  */
 export interface TransportOptions {
-    /** Target host (DNS name or IP literal). */
+    /**
+     * Target host — a DNS name, or an IP literal. An IP literal (IPv4
+     * dotted-quad; IPv6 bare or in the bracketed WHATWG URL form, `[::1]`)
+     * is dialled DIRECTLY: the injected resolver is never consulted and the
+     * bracket wrapper is stripped before the socket dial (Chrome resolves
+     * names only, never addresses).
+     */
     readonly host: string;
     /** Target port. */
     readonly port: number;

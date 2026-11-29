@@ -126,6 +126,18 @@ address families. Both strategies are modeled on Chromium
 HappyEyeballsV3 experiment (`net/base/features.cc:86-89`, disabled by
 default in Chrome). The default never changes: the experiment is opt-in.
 
+### IP-literal hosts
+
+An IP-LITERAL host is dialled directly, in BOTH strategies — the resolver is
+never consulted (Chrome resolves names, never addresses; a bracketed literal
+handed to a resolver fails with `getaddrinfo ENOTFOUND [::1]`). `connect({
+host })` accepts IPv4 dotted-quad (`127.0.0.1`), bare IPv6 (`::1`), and the
+bracketed WHATWG URL form (`[::1]` — the brackets are URL syntax and are
+stripped before the socket dial); the socket dials the bare address with the
+literal's own address family. `resolveHost` and `resolveHostCandidates`
+return that single candidate for a literal without a lookup. A host that is
+not a valid literal stays on the resolver path.
+
 ### DNS contract note
 
 DNS runs INSIDE the connect budget. Resolution prefers ONE dual-family
@@ -211,7 +223,8 @@ SYN waits only for the first known endpoint, not for resolution to complete.
 | --- | --- | --- |
 | `connect()` | function | Resolve DNS and establish a TCP transport |
 | `resolveHost()` | function | Resolve a host to an address (injectable lookup) |
-| `resolveHostCandidates()` | function | Resolve a host to EVERY address of both families, preferred family first (one `lookupAll` when provided, else two awaited `lookup` calls) |
+| `resolveHostCandidates()` | function | Resolve a host to EVERY address of both families, preferred family first (one `lookupAll` when provided, else two awaited `lookup` calls); an IP literal is returned as the single candidate without a lookup |
+| `parseIpLiteralAddress()` | function | Parse a host as an IP literal (bracketed IPv6 accepted) into the dialable bare address + family; `undefined` for a DNS name |
 | `TcpTransport` | class | Concrete `Transport` implementation |
 | `Transport` | interface | Public contract higher layers depend on (extends `EventProvider`) |
 | `StreamTransport` / `DatagramTransport` | types | Reliable ordered byte stream (alias of the canonical `Transport`) and datagram transport, re-exported from `@browsercore/contracts` |
