@@ -21,7 +21,7 @@ npm install @browsercore/transport
 
 ```ts
 import { connect } from "@browsercore/transport";
-import { nodeEventProvider } from "@browsercore/browsersmith";
+import { nodeDns, nodeEventProvider, nodeNet } from "browsersmith";
 
 const transport = await connect({
     host: "example.com",
@@ -59,7 +59,7 @@ Every timer this package arms (the ONE job-level connect deadline, the
 and the 250 ms slow-attempt threshold (happy-eyeballs-v3), idle eviction,
 the per-read deadline) and every timestamp it mints (correlation ids) runs
 through the **canonical `Clock` contract** from `@browsercore/contracts`
-(`src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
+(`@browsercore/contracts`'s `src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
 contract is the single time contract across the stack
 (tls/http1/http2/http3/quic).
 
