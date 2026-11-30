@@ -144,6 +144,8 @@ class ScopedEventProviderImpl implements EventProvider {
  * the base provider stays the single injected backend while delivery is
  * scoped per instance.
  *
+ * @since 0.2.14
+ *
  * @param base - The shared EventProvider backend (listener store + dispatcher).
  * @param namespace - Transport-unique channel prefix for this scope.
  * @returns An EventProvider whose surface is confined to the namespace.

@@ -48,7 +48,7 @@ export type { RandomSource } from "./random-source.js";
 
 export { assertNever } from "./utils.js";
 
-export { createTypedEventEmitter } from "./events.js";
+export { createTypedEventEmitter, createScopedEventProvider } from "./events.js";
 export type { TypedEventEmitter } from "@browsercore/contracts";
 
 // Re-export platform-agnostic contracts for convenience — consumers can pull
