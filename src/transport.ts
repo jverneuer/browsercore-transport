@@ -267,6 +267,20 @@ export class TcpTransport implements Transport {
     }
 
     /**
+     * Clear this transport's per-instance event channels on the injected
+     * EventProvider. MUST run only after the terminal `"close"` emission —
+     * consumers (e.g. a connection pool's close watcher) observe that event to
+     * retire the connection, and `emit` delivers to listeners synchronously,
+     * so clearing after the emission keeps every observer notified while still
+     * guaranteeing that no listener outlives the closed transport. The scoped
+     * view (see the constructor) clears ONLY this transport's channels, so
+     * sibling transports sharing one process-wide provider are untouched.
+     */
+    private clearEventChannels(): void {
+        this.events.removeAllListeners();
+    }
+
+    /**
      * Wire the session event surface to the (already connected) winning
      * socket: `data`, `drain`, `end`, `error`, `close`. Pre-connect failures
      * were handled inside the connect job — every handler here assumes an
@@ -318,7 +332,8 @@ export class TcpTransport implements Transport {
             this.timers.clearAll();
             // Only auto-transition on *unexpected* closes (still open/connecting).
             // A user-initiated close() drives the transition to "closed" itself.
-            if (this.state.state === "open" || this.state.state === "connecting") {
+            const unexpected = this.state.state === "open" || this.state.state === "connecting";
+            if (unexpected) {
                 const reason: CloseReason = hadError
                     ? { kind: "error", error: new TransportError("socket closed with error") }
                     : { kind: "remote_close" };
@@ -328,6 +343,16 @@ export class TcpTransport implements Transport {
             this.rejectPendingRead(closeErr);
             this.drain.reject(closeErr);
             this.emit("close", hadError);
+            // On an unexpected/error close THIS handler drove the terminal
+            // transition and delivered the final events, so the channels can be
+            // detached right here. A user-initiated close() delivers its own
+            // final `"closed"` state AFTER this handler (its socket listener was
+            // registered later), so that path clears in close() instead —
+            // clearing here would strip the `"state"` observer before it sees
+            // the final transition.
+            if (unexpected) {
+                this.clearEventChannels();
+            }
         });
     }
 
@@ -456,17 +481,30 @@ export class TcpTransport implements Transport {
             if (job) {
                 job.cancel(new TransportError("connect aborted: transport closed during connect"));
             }
+            // Terminal without a session: no `"close"` emission can follow
+            // (the socket was never wired), so clear the channels here.
+            this.clearEventChannels();
             return Promise.resolve();
         }
         this.transition({ state: "closing" });
         const socket = this.socket;
         if (!socket || socket.destroyed) {
             this.transition({ state: "closed", reason: effectiveReason });
+            // A destroyed socket's close handler already cleared the channels;
+            // the defensive repeat covers the window where `destroyed` flipped
+            // before that handler ran. Idempotent by construction.
+            this.clearEventChannels();
             return Promise.resolve();
         }
         return new Promise<void>((resolve) => {
             socket.once("close", () => {
                 this.transition({ state: "closed", reason: effectiveReason });
+                // The final `"closed"` state was just delivered (the session's
+                // own `"close"` fired earlier, inside the handler registered by
+                // `_wireSession`): detach this transport's channels from the
+                // (possibly shared) provider so a closed transport never leaves
+                // listeners behind on it.
+                this.clearEventChannels();
                 resolve();
             });
             socket.end();

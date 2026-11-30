@@ -44,7 +44,9 @@ await transport.close();
 Event delivery is scoped per transport instance: registrations and emissions
 are namespaced onto the injected provider under a transport-unique channel, so
 a shared provider (e.g. a process-wide `nodeEventProvider` singleton) never
-cross-delivers `data`/`close`/`error` events between transports.
+cross-delivers `data`/`close`/`error` events between transports. A closed
+transport detaches its channels: closing a transport leaves the shared
+provider's listener counts exactly where they were before it connected.
 
 ## The clock seam (deterministic time)
 
@@ -241,6 +243,7 @@ SYN waits only for the first known endpoint, not for resolution to complete.
 | `ReadTimeoutError` | class | A `read()` saw no data within the per-read timeout |
 | `DeterministicRandom` / `createRandomSource()` | class / function | Injectable `RandomSource` for downstream protocol layers — `DeterministicRandom` is a seeded xorshift32 for repeatable tests, NOT cryptographically secure; the default source uses Web Crypto |
 | `createTypedEventEmitter()` | function | Typed event surface over an injected `EventProvider` (backend stays swappable) |
+| `createScopedEventProvider()` | function | Per-instance view of a shared `EventProvider` — namespaces every operation onto `<namespace>:<event>` channels (used by `TcpTransport`; exportable for higher layers that share a process-wide provider) |
 | `Net` / `Socket` / `DnsResolver` / `ConnectOptions` / `IPAddress` | interfaces (re-export) | Platform adapter contracts re-exported from `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock`, platform globals (`Date.now`, `performance.now`, `setTimeout`) |
 | `Clock` / `TimerHandle` | interface / type | Canonical time contract re-exported from `@browsercore/contracts` |
