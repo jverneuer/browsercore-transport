@@ -21,7 +21,7 @@ npm install @browsercore/transport
 
 ```ts
 import { connect } from "@browsercore/transport";
-import { nodeEventProvider } from "@browsercore/browsersmith";
+import { nodeDns, nodeEventProvider, nodeNet } from "browsersmith";
 
 const transport = await connect({
     host: "example.com",
@@ -47,19 +47,19 @@ a shared provider (e.g. a process-wide `nodeEventProvider` singleton) never
 cross-delivers `data`/`close`/`error` events between transports. A transport
 always ends with exactly one terminal `"close"` emission, and detaches its
 channels once that emission (and the final `"closed"` state) has been
-delivered — however it closes (user `close()`, server FIN, socket error/RST,
+delivered, however it closes (user `close()`, server FIN, socket error/RST,
 destroy, cancellation mid-connect). Closing a transport therefore leaves the
 shared provider's listener counts exactly where they were before it
 connected.
 
 ## The clock seam (deterministic time)
 
-Every timer this package arms — the ONE job-level connect deadline, the
+Every timer this package arms (the ONE job-level connect deadline, the
 300 ms family-fallback timer (chrome strategy), the 50 ms resolution delay
 and the 250 ms slow-attempt threshold (happy-eyeballs-v3), idle eviction,
-the per-read deadline — and every timestamp it mints (correlation ids) runs
+the per-read deadline) and every timestamp it mints (correlation ids) runs
 through the **canonical `Clock` contract** from `@browsercore/contracts`
-(`src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
+(`@browsercore/contracts`'s `src/time.ts`), never through bare `setTimeout`/`Date.now`. The same
 contract is the single time contract across the stack
 (tls/http1/http2/http3/quic).
 
@@ -90,7 +90,7 @@ Unit contract honored throughout this package:
 - **`now()` only where wall time is semantically required**, for correlation-id
   minting (`connect()` ids are `transport_${clock.now().toString(36)}`).
 - **`TimerHandle` is opaque**: timer tokens are `object`, never a runtime
-  timer type — no `NodeJS.Timeout` (or equivalent) leaks into the published
+  timer type, so no `NodeJS.Timeout` (or equivalent) leaks into the published
   `.d.ts`.
 
 ### Deterministic testing
@@ -127,18 +127,18 @@ timing on the same virtual clock.
 
 `connectStrategy` (default `"chrome"`) picks how a connect races the two
 address families. Both strategies are modeled on Chromium
-140.0.7339.100 — `"chrome"` on the classic `TransportConnectJob`
+140.0.7339.100: `"chrome"` on the classic `TransportConnectJob`
 (`net/socket/transport_connect_job.cc`), `"happy-eyeballs-v3"` on the
 HappyEyeballsV3 experiment (`net/base/features.cc:86-89`, disabled by
 default in Chrome). The default never changes: the experiment is opt-in.
 
 ### IP-literal hosts
 
-An IP-LITERAL host is dialled directly, in BOTH strategies — the resolver is
+An IP-LITERAL host is dialled directly, in BOTH strategies: the resolver is
 never consulted (Chrome resolves names, never addresses; a bracketed literal
 handed to a resolver fails with `getaddrinfo ENOTFOUND [::1]`). `connect({
 host })` accepts IPv4 dotted-quad (`127.0.0.1`), bare IPv6 (`::1`), and the
-bracketed WHATWG URL form (`[::1]` — the brackets are URL syntax and are
+bracketed WHATWG URL form (`[::1]`; the brackets are URL syntax and are
 stripped before the socket dial); the socket dials the bare address with the
 literal's own address family. `resolveHost` and `resolveHostCandidates`
 return that single candidate for a literal without a lookup. A host that is
@@ -148,7 +148,7 @@ not a valid literal stays on the resolver path.
 
 DNS runs INSIDE the connect budget. Resolution prefers ONE dual-family
 lookup: a resolver that provides `DnsResolver.lookupAll?`
-(`@browsercore/contracts` 0.2.9's optional member — "one system lookup
+(`@browsercore/contracts` 0.2.9's optional member: "one system lookup
 where the platform performs one") is called exactly once; otherwise the two
 per-family `lookup` calls run awaited together. Addresses are deduped
 across families, so a passthrough resolver that answers every family with
@@ -158,7 +158,7 @@ full result before dialing; happy-eyeballs-v3 streams per-family `lookup`
 results as they arrive. A lookup that settles after the deadline is
 ignored.
 
-### `"chrome"` (default) — what a server observes
+### `"chrome"` (default): what a server observes
 
 Resolution completes first; then per-family sub-jobs run. Inside a family,
 addresses are tried STRICTLY SEQUENTIALLY: the next SYN only after the
@@ -166,39 +166,39 @@ previous attempt fails. `ipv6: true` (the default) prefers IPv6.
 
 | Situation | SYN order and timing |
 | --- | --- |
-| IPv6 + IPv4 both resolve | SYN to IPv6 addr #1 at t=0; if unanswered, IPv6 addr #2 after it fails; IPv4 addr #1 SYN at t=300 ms (fallback timer), IPv4 addr #2 after it fails — IPv6 attempts keep running in parallel |
+| IPv6 + IPv4 both resolve | SYN to IPv6 addr #1 at t=0; if unanswered, IPv6 addr #2 after it fails; IPv4 addr #1 SYN at t=300 ms (fallback timer), IPv4 addr #2 after it fails. IPv6 attempts keep running in parallel |
 | IPv6 sub-job fails completely before 300 ms (e.g. both addresses refuse) | fallback timer cancelled; IPv4 SYN immediately (same tick as the last IPv6 failure) |
 | IPv4 only (no AAAA / lookup failed) | IPv4 SYN at t=0; no fallback timer |
 | IPv6 only (no A / lookup failed) | IPv6 SYNs strictly sequential from t=0; no fallback timer |
 | `ipv6: false` | mirrored: IPv4 SYN at t=0, IPv6 SYN at t=300 ms (or immediately if IPv4 fails first) |
 | Any address connects | first success wins; every other in-flight socket is destroyed (RST to the losers) |
 | Everything fails | error of the LAST-finishing sub-job is surfaced |
-| Host or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms) fails the connect with `ConnectTimeoutError` — it covers DNS too |
+| Host or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms) fails the connect with `ConnectTimeoutError`; it covers DNS too |
 
 There are NO per-attempt timeouts in this strategy: Chrome bounds the
 whole job, not each SYN; an unanswered SYN simply hangs until the job
 deadline.
 
-### `"happy-eyeballs-v3"` (opt-in) — what a server observes
+### `"happy-eyeballs-v3"` (opt-in): what a server observes
 
 Resolution streams: the preferred family's lookup starts at t=0; the other
-family's lookup starts no later than the earliest of — the 50 ms resolution
+family's lookup starts no later than the earliest of: the 50 ms resolution
 delay (when no endpoint is known yet), the 250 ms slow mark of a running
 attempt, or the moment a failed attempt has no preferred endpoint left to
-try. The first TCP attempt starts as soon as ANY endpoint is known — the first
+try. The first TCP attempt starts as soon as ANY endpoint is known: the first
 SYN waits only for the first known endpoint, not for resolution to complete.
 
 | Situation | SYN order and timing |
 | --- | --- |
 | Preferred DNS fast, endpoint connects | lookup at t=0, SYN at t≈0; no other lookup, no other SYN |
 | Preferred DNS slow (>50 ms) | other family's lookup SYN-ready at t=50 ms; first SYN as soon as its endpoint lands |
-| Attempt unconnected at 250 ms | marked slow; the alternate family's lookup starts NOW if it has not already, and a SYN to a DIFFERENT known endpoint (never a repeat) fires immediately at t_first+250 ms, in parallel with the slow attempt — a black-holed preferred family is raced, not left hanging until the job deadline: its alternate endpoint dials the moment the lookup resolves |
+| Attempt unconnected at 250 ms | marked slow; the alternate family's lookup starts NOW if it has not already, and a SYN to a DIFFERENT known endpoint (never a repeat) fires immediately at t_first+250 ms, in parallel with the slow attempt. A black-holed preferred family is raced, not left hanging until the job deadline: its alternate endpoint dials the moment the lookup resolves |
 | Attempt fails | next SYN immediately (same tick), to the next untried endpoint |
 | Endpoints of both families queued | preferred family's endpoints are picked first |
 | Slow attempt to the non-preferred family then CONNECTS | it wins; every other in-flight socket is destroyed |
 | Everything fails (both lookups done, queue empty) | the LAST TCP error (chronologically) is surfaced |
 | Both lookups fail or return nothing | `DnsResolutionError` |
-| DNS or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms) — covers DNS too |
+| DNS or an attempt hangs | ONE job-level deadline (`connectTimeoutMs`, default 10 000 ms); it covers DNS too |
 
 ### Error surface
 
@@ -216,12 +216,12 @@ SYN waits only for the first known endpoint, not for resolution to complete.
   the caller's single `connectTimeoutMs` (default 10 000 ms) as that ONE
   deadline. A crawler wants a bounded, caller-tuned connect.
 - **`ipv6: false` flips the preferred family.** Chrome always prefers IPv6;
-  here the flag chooses which family's sub-job/lookup starts first — the
+  here the flag chooses which family's sub-job/lookup starts first: the
   fallback and streaming mechanics are identical.
 - **HappyEyeballsV3 is opt-in.** Chrome ships it behind a disabled-by-
   default feature flag; the default here is the same classic chrome shape.
 - **Endpoint streaming (v3) consumes per-family `lookup` calls**, not a
-  single `lookupAll` — resolution order stays observable per family.
+  single `lookupAll`, so resolution order stays observable per family.
 
 ## Public API
 
@@ -235,7 +235,7 @@ SYN waits only for the first known endpoint, not for resolution to complete.
 | `Transport` | interface | Public contract higher layers depend on (extends `EventProvider`) |
 | `StreamTransport` / `DatagramTransport` | types | Reliable ordered byte stream (alias of the canonical `Transport`) and datagram transport, re-exported from `@browsercore/contracts` |
 | `TransportOptions` | interface | Options for `connect()` (timeouts, `connectStrategy`, IPv6, DNS, no-delay, events, clock) |
-| `ConnectStrategy` | type | `"chrome" \| "happy-eyeballs-v3"` — dual-family connect strategy (default `"chrome"`) |
+| `ConnectStrategy` | type | `"chrome" \| "happy-eyeballs-v3"`: dual-family connect strategy (default `"chrome"`) |
 | `TransportState` | discriminated union | `connecting \| open \| closing \| closed` |
 | `CloseReason` | discriminated union | Why a transport closed (`client_close`, `remote_close`, `error`, `timeout`) |
 | `ResolvedAddress` | interface | Address family + IP returned by `resolveHost()` |
@@ -245,9 +245,9 @@ SYN waits only for the first known endpoint, not for resolution to complete.
 | `DnsResolutionError` | class | DNS lookup failed |
 | `IdleTimeoutError` | class | No data flowed within the idle timeout |
 | `ReadTimeoutError` | class | A `read()` saw no data within the per-read timeout |
-| `DeterministicRandom` / `createRandomSource()` | class / function | Injectable `RandomSource` for downstream protocol layers — `DeterministicRandom` is a seeded xorshift32 for repeatable tests, NOT cryptographically secure; the default source uses Web Crypto |
+| `DeterministicRandom` / `createRandomSource()` | class / function | Injectable `RandomSource` for downstream protocol layers. `DeterministicRandom` is a seeded xorshift32 for repeatable tests, NOT cryptographically secure; the default source uses Web Crypto |
 | `createTypedEventEmitter()` | function | Typed event surface over an injected `EventProvider` (backend stays swappable) |
-| `createScopedEventProvider()` | function | Per-instance view of a shared `EventProvider` — namespaces every operation onto `<namespace>:<event>` channels (used by `TcpTransport`; exportable for higher layers that share a process-wide provider) |
+| `createScopedEventProvider()` | function | Per-instance view of a shared `EventProvider`; it namespaces every operation onto `<namespace>:<event>` channels (used by `TcpTransport`; exportable for higher layers that share a process-wide provider) |
 | `Net` / `Socket` / `DnsResolver` / `ConnectOptions` / `IPAddress` | interfaces (re-export) | Platform adapter contracts re-exported from `@browsercore/contracts` |
 | `systemClock` | const | Default `Clock`, platform globals (`Date.now`, `performance.now`, `setTimeout`) |
 | `Clock` / `TimerHandle` | interface / type | Canonical time contract re-exported from `@browsercore/contracts` |
