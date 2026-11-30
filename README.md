@@ -44,9 +44,13 @@ await transport.close();
 Event delivery is scoped per transport instance: registrations and emissions
 are namespaced onto the injected provider under a transport-unique channel, so
 a shared provider (e.g. a process-wide `nodeEventProvider` singleton) never
-cross-delivers `data`/`close`/`error` events between transports. A closed
-transport detaches its channels: closing a transport leaves the shared
-provider's listener counts exactly where they were before it connected.
+cross-delivers `data`/`close`/`error` events between transports. A transport
+always ends with exactly one terminal `"close"` emission, and detaches its
+channels once that emission (and the final `"closed"` state) has been
+delivered — however it closes (user `close()`, server FIN, socket error/RST,
+destroy, cancellation mid-connect). Closing a transport therefore leaves the
+shared provider's listener counts exactly where they were before it
+connected.
 
 ## The clock seam (deterministic time)
 

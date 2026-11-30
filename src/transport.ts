@@ -332,8 +332,11 @@ export class TcpTransport implements Transport {
             this.timers.clearAll();
             // Only auto-transition on *unexpected* closes (still open/connecting).
             // A user-initiated close() drives the transition to "closed" itself.
-            const unexpected = this.state.state === "open" || this.state.state === "connecting";
-            if (unexpected) {
+            // An ERROR close reads "closed" here too: the socket "error"
+            // handler above already drove the terminal transition, so the
+            // detach below must not be keyed on having transitioned.
+            const userCloseInFlight = this.state.state === "closing";
+            if (this.state.state === "open" || this.state.state === "connecting") {
                 const reason: CloseReason = hadError
                     ? { kind: "error", error: new TransportError("socket closed with error") }
                     : { kind: "remote_close" };
@@ -343,14 +346,15 @@ export class TcpTransport implements Transport {
             this.rejectPendingRead(closeErr);
             this.drain.reject(closeErr);
             this.emit("close", hadError);
-            // On an unexpected/error close THIS handler drove the terminal
-            // transition and delivered the final events, so the channels can be
-            // detached right here. A user-initiated close() delivers its own
-            // final `"closed"` state AFTER this handler (its socket listener was
-            // registered later), so that path clears in close() instead —
-            // clearing here would strip the `"state"` observer before it sees
-            // the final transition.
-            if (unexpected) {
+            // Detach once the FINAL emission has been delivered. On an error
+            // or unexpected close that is THIS handler — the terminal
+            // transition already happened ("error" handler or the branch
+            // above) and `"close"` was just delivered. On a user-initiated
+            // close (state "closing") close()'s own socket listener, which
+            // was registered later than this one, still delivers the final
+            // `"closed"` transition after us — clearing here would strip its
+            // `"state"` observer, so that path detaches in close() instead.
+            if (!userCloseInFlight) {
                 this.clearEventChannels();
             }
         });
@@ -481,8 +485,11 @@ export class TcpTransport implements Transport {
             if (job) {
                 job.cancel(new TransportError("connect aborted: transport closed during connect"));
             }
-            // Terminal without a session: no `"close"` emission can follow
-            // (the socket was never wired), so clear the channels here.
+            // Terminal without a session: deliver the contract's terminal
+            // event (nothing was ever wired, so this is the one and only
+            // `"close"`), THEN detach — no listener may outlive the closed
+            // transport, and no emission follows to race the detach.
+            this.emit("close", false);
             this.clearEventChannels();
             return Promise.resolve();
         }
@@ -490,10 +497,16 @@ export class TcpTransport implements Transport {
         const socket = this.socket;
         if (!socket || socket.destroyed) {
             this.transition({ state: "closed", reason: effectiveReason });
-            // A destroyed socket's close handler already cleared the channels;
-            // the defensive repeat covers the window where `destroyed` flipped
-            // before that handler ran. Idempotent by construction.
-            this.clearEventChannels();
+            // A destroyed socket still delivers its own `"close"` event; the
+            // session handler emits the final `"close"` to the watchers and
+            // THEN detaches (the state reads "closed" by then, so the
+            // user-close exception does not apply). Detaching here would
+            // strip the `"close"` watchers one emission early. Only the
+            // no-socket corner — no session was ever wired, so no emission
+            // can follow — detaches right here.
+            if (!socket) {
+                this.clearEventChannels();
+            }
             return Promise.resolve();
         }
         return new Promise<void>((resolve) => {

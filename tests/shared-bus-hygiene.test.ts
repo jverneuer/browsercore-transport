@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
 import { createServer, type Socket } from "node:net";
-import type { EventProvider } from "@browsercore/contracts";
-import { connect } from "../src/index.js";
+import type { Clock, DnsResolver, EventProvider, Net } from "@browsercore/contracts";
+import { connect, systemClock, TcpTransport, type Transport, type TransportId, type TransportOptions, type TransportState } from "../src/index.js";
 import { nodeNet, mockDns } from "./helpers.js";
 
 /**
@@ -45,12 +45,20 @@ function totalListeners(emitter: EventEmitter): number {
 class Loopback {
     public readonly port: number;
     private readonly server: ReturnType<typeof createServer>;
+    private readonly accepted: Socket[] = [];
+    private readonly acceptWaiters: Array<(sock: Socket) => void> = [];
 
     private constructor(server: ReturnType<typeof createServer>, port: number) {
         this.server = server;
         this.port = port;
         server.on("connection", (sock: Socket) => {
             sock.on("error", () => {});
+            const waiter = this.acceptWaiters.shift();
+            if (waiter !== undefined) {
+                waiter(sock);
+            } else {
+                this.accepted.push(sock);
+            }
             sock.on("data", (chunk: Buffer) => sock.write(chunk));
         });
     }
@@ -68,7 +76,21 @@ class Loopback {
         });
     }
 
+    /** Resolves with the next accepted server-side socket (for driving terminal paths). */
+    public nextAccepted(): Promise<Socket> {
+        const existing = this.accepted.shift();
+        if (existing !== undefined) {
+            return Promise.resolve(existing);
+        }
+        return new Promise<Socket>((resolve) => {
+            this.acceptWaiters.push(resolve);
+        });
+    }
+
     public async close(): Promise<void> {
+        for (const sock of this.accepted) {
+            sock.destroy();
+        }
         await new Promise<void>((resolve) => this.server.close(() => resolve()));
     }
 }
@@ -135,5 +157,161 @@ describe("shared-bus listener hygiene", () => {
             process.off("warning", onWarning);
             await loopback.close();
         }
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Per-terminal-path delivery: whatever closes a transport, the pool-style
+// `"close"` watcher observes EXACTLY ONE `"close"`, a `"state"` observer sees
+// `"closed"`, and the shared provider's listener counts return to the
+// baseline. (Clearing the channels before those final emissions — or skipping
+// the detach on any path — fails these tests.)
+// ---------------------------------------------------------------------------
+
+/** Watcher bundle attached in the pool's shape: close + state + error. */
+interface TerminalWatch {
+    closeEvents: boolean[];
+    states: string[];
+    closed: Promise<void>;
+}
+
+function watchTerminal(transport: Transport): TerminalWatch {
+    const watch: TerminalWatch = {
+        closeEvents: [],
+        states: [],
+        closed: undefined as unknown as Promise<void>,
+    };
+    watch.closed = new Promise<void>((resolve) => {
+        transport.on("close", () => {
+            watch.closeEvents.push(true);
+            resolve();
+        });
+    });
+    transport.on("state", (...args: unknown[]) => {
+        const [state] = args as [TransportState];
+        watch.states.push(state.state);
+    });
+    transport.on("error", (): void => {});
+    return watch;
+}
+
+/** Bounded wait so a missing delivery FAILS instead of hanging the suite. */
+function within<T>(promise: Promise<T>, label: string): Promise<T> {
+    return Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+            setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 2_000);
+        }),
+    ]);
+}
+
+describe("terminal-path delivery and detach", () => {
+    it("error close (RST): one close event, state closed, provider back to baseline", async () => {
+        const loopback = await Loopback.create();
+        try {
+            const { provider, emitter } = createRealEventProvider();
+            const transport = await connect({ host: "127.0.0.1", port: loopback.port, ipv6: false, net: nodeNet, dns: mockDns("127.0.0.1"), events: provider });
+            const watch = watchTerminal(transport);
+            const serverSock = await loopback.nextAccepted();
+            // Unread data + destroy() → RST → the client socket errors before it closes.
+            serverSock.write("payload");
+            serverSock.resetAndDestroy();
+            await within(watch.closed, "the close event (error close)");
+            expect(watch.closeEvents).toHaveLength(1);
+            expect(watch.states).toContain("closed");
+            expect(totalListeners(emitter)).toBe(0);
+        } finally {
+            await loopback.close();
+        }
+    });
+
+    it("unexpected close (server FIN): one close event, state closed, provider back to baseline", async () => {
+        const loopback = await Loopback.create();
+        try {
+            const { provider, emitter } = createRealEventProvider();
+            const transport = await connect({ host: "127.0.0.1", port: loopback.port, ipv6: false, net: nodeNet, dns: mockDns("127.0.0.1"), events: provider });
+            const watch = watchTerminal(transport);
+            const serverSock = await loopback.nextAccepted();
+            serverSock.end();
+            await within(watch.closed, "the close event (unexpected close)");
+            expect(watch.closeEvents).toHaveLength(1);
+            expect(watch.states).toContain("closed");
+            expect(totalListeners(emitter)).toBe(0);
+        } finally {
+            await loopback.close();
+        }
+    });
+
+    it("user close(): one close event, state closing -> closed in order, provider back to baseline", async () => {
+        const loopback = await Loopback.create();
+        try {
+            const { provider, emitter } = createRealEventProvider();
+            const transport = await connect({ host: "127.0.0.1", port: loopback.port, ipv6: false, net: nodeNet, dns: mockDns("127.0.0.1"), events: provider });
+            const watch = watchTerminal(transport);
+            await transport.close();
+            await within(watch.closed, "the close event (user close)");
+            expect(watch.closeEvents).toHaveLength(1);
+            // The state observer attaches after connect(), so the initial
+            // "open" is not recorded; close() delivers "closing" then "closed".
+            expect(watch.states).toEqual(["closing", "closed"]);
+            expect(totalListeners(emitter)).toBe(0);
+        } finally {
+            await loopback.close();
+        }
+    });
+
+    it("destroyed socket + close(): one close event, state closed, provider back to baseline", async () => {
+        const loopback = await Loopback.create();
+        try {
+            const { provider, emitter } = createRealEventProvider();
+            const transport = await connect({ host: "127.0.0.1", port: loopback.port, ipv6: false, net: nodeNet, dns: mockDns("127.0.0.1"), events: provider });
+            const watch = watchTerminal(transport);
+            // Destroy the underlying socket and call close() in the SAME tick:
+            // close() then sees `socket.destroyed` and takes the early-out
+            // branch — the socket's own close event must still deliver the
+            // final `"close"` to the watcher before the channels detach.
+            await loopback.nextAccepted();
+            (transport as unknown as { socket: Socket }).socket.destroy();
+            await transport.close();
+            await within(watch.closed, "the close event (destroyed socket)");
+            expect(watch.closeEvents).toHaveLength(1);
+            expect(watch.states).toContain("closed");
+            expect(totalListeners(emitter)).toBe(0);
+        } finally {
+            await loopback.close();
+        }
+    });
+
+    it("close() during connect: channels detached, provider back to baseline", async () => {
+        // The transport instance only escapes `connect()` once established, so
+        // the cancellation path drives the instance directly (private
+        // constructor + `_establish` — the seam deterministic-clock.test.ts
+        // uses for the same path).
+        type TransportFactory = new (id: TransportId, events: EventProvider, clock: Clock) => TcpTransport;
+        const clock = systemClock;
+        const hangingNet: Net = {
+            connect: () => new Promise<Socket>(() => {}) as unknown as Socket,
+        };
+        const neverDns: DnsResolver = { lookup: () => new Promise(() => {}) };
+        const { provider, emitter } = createRealEventProvider();
+        const Ctor = TcpTransport as unknown as TransportFactory;
+        const transport = new Ctor("transport_cancel_hygiene" as TransportId, provider, clock);
+        const watch = watchTerminal(transport);
+        const establishing = (transport as unknown as { _establish(options: TransportOptions): Promise<void> })._establish({
+            host: "cancel-hygiene.example",
+            port: 443,
+            connectTimeoutMs: 5_000,
+            net: hangingNet,
+            dns: neverDns,
+            clock,
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(transport.state.state).toBe("connecting");
+        await transport.close();
+        await expect(establishing).rejects.toThrow(/connect aborted/);
+        expect(watch.states).toEqual(["closed"]);
+        await within(watch.closed, "the close event (cancel)");
+        expect(watch.closeEvents).toHaveLength(1);
+        expect(totalListeners(emitter)).toBe(0);
     });
 });
